@@ -2,15 +2,15 @@ defmodule Feeb.DB.Boot do
   @moduledoc false
 
   require Logger
-  alias Feeb.DB.{Config, Migrator, Query, Schema}
+  alias Feeb.DB.{Config, Query, Schema}
 
   @boot_indicator_key :feebdb_finished_booting
 
-  def run do
-    # Before anything else: shards opened meanwhile (e.g. by a test helper) migrate with it
-    Migrator.setup()
+  @global_shard_id 1
+  @setup_shard_id -1
 
-    # Queries before shards, so `:on_shard_boot` hooks can use them while the shards migrate
+  def run do
+    # Queries need to be compiled before shards are migrated, so they can be used on hooks
     {t, _} = :timer.tc(fn -> prepare() end)
     Logger.info("Queries compiled in #{trunc(t / 1000)}ms")
 
@@ -48,8 +48,6 @@ defmodule Feeb.DB.Boot do
   ##################################################################################################
 
   def migrate_shards do
-    Migrator.setup()
-
     Enum.each(Config.contexts(), fn context ->
       # Make sure the context is fully set up and ready to migrate shards
       bootstrap_context(context)
@@ -67,15 +65,19 @@ defmodule Feeb.DB.Boot do
   end
 
   defp migrate_global_shards(%{shard_type: :global} = context) do
-    migrate_shard(context, 1)
+    migrate_shard(context, @global_shard_id)
     :done
   end
 
   defp migrate_global_shards(_), do: :done
 
   defp migrate_application_shards(context) do
+    # Skip shards that were already migrated (setup and global shards, if applicable)
+    shards_to_skip = shards_to_skip_during_application_pass(context)
+
     context
     |> get_shards_for_context()
+    |> Stream.reject(&(&1 in shards_to_skip))
     |> Stream.each(fn shard_id -> migrate_shard(context, shard_id) end)
     |> Stream.run()
 
@@ -83,9 +85,14 @@ defmodule Feeb.DB.Boot do
   end
 
   defp migrate_setup_shards(context) do
-    migrate_shard(context, -1)
+    migrate_shard(context, @setup_shard_id)
     :done
   end
+
+  defp shards_to_skip_during_application_pass(%{shard_type: :global}),
+    do: [@global_shard_id, @setup_shard_id]
+
+  defp shards_to_skip_during_application_pass(_), do: [@setup_shard_id]
 
   # Shards of ID -99 are for internal testing and are not migrated by default
   defp migrate_shard(_, -99), do: :ok
@@ -131,7 +138,7 @@ defmodule Feeb.DB.Boot do
     all_models = get_all_models()
 
     Enum.each(Config.contexts(), fn context ->
-      Feeb.DB.begin(context.name, -1, :read)
+      Feeb.DB.begin(context.name, @setup_shard_id, :read)
       validate_database(all_models, context.name)
       Feeb.DB.commit()
     end)

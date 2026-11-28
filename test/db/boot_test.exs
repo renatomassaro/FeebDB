@@ -1,7 +1,7 @@
 defmodule Feeb.DB.BootTest do
   # Not async because migrate_shards/0 opens every shard (see delete_all_dbs_but_this_one/1)
   use Test.Feeb.DBCase, async: false
-  alias Feeb.DB.{Boot, Hooks, LocalState, Migrator, SQLite}
+  alias Feeb.DB.{Boot, Config, Hooks, LocalState, Migrator, Repo, SQLite}
   alias Feeb.DB, as: DB
 
   @moduletag db: :raw
@@ -39,6 +39,17 @@ defmodule Feeb.DB.BootTest do
       Test.Feeb.DB.delete_all_dbs_but_this_one(db)
       on_exit(&Test.Feeb.DB.reset_hooks/0)
 
+      # The util above (delete_all_dbs_but_this_one) will deleete all the shards opened during the
+      # boot process, but their connection are still open. Put the files back so the application
+      # pass can find them, as it would happen in a production-like scenario
+      Enum.each(Config.contexts(), fn ctx ->
+        File.touch!(Repo.get_path(ctx.name, -1))
+        if ctx.shard_type == :global, do: File.touch!(Repo.get_path(ctx.name, 1))
+      end)
+
+      # In a dedicated context, shard 1 is a regular application shard
+      {:ok, _, _} = Test.Feeb.DB.Setup.new_test_db(:test, shard_id: 1)
+
       test_pid = self()
 
       Hooks.register(:on_shard_boot, :test, fn payload ->
@@ -62,6 +73,7 @@ defmodule Feeb.DB.BootTest do
       # Global, setup and application shards
       assert {:lobby, 1} in shards
       assert {:test, -1} in shards
+      assert {:test, 1} in shards
       assert {:raw, shard_id} in shards
 
       # The hook runs inside a write transaction, with capture and hooks disabled
