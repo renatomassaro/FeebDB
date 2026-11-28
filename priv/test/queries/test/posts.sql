@@ -6,3 +6,7 @@ DELETE FROM posts WHERE is_draft = 1;
 
 -- :insert_or_ignore
 INSERT OR IGNORE INTO posts (id, title, body) VALUES (?, ?, ?);
+
+-- :insert_two_values
+-- @bind [:id, :title, :body, :id, :title, :body]
+INSERT INTO posts (id, title, body) VALUES (?, ?, ?), (?, ?, ?);

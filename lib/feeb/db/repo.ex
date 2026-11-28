@@ -443,6 +443,9 @@ defmodule Feeb.DB.Repo do
   defp format_result(:all, query_id, query, rows, _, %{format: :schema}),
     do: {:ok, create_schema_from_rows(query_id, query, rows)}
 
+  # Insert statement that inserted several row (multiple VALUES). Not supported (yet?)
+  defp format_result(:insert, _, _, [_, _ | _], _, _), do: {:error, :multiple_results}
+
   defp format_result(:insert, query_id, _, [row], _, %{capture: true, format: :schema}),
     do: {:ok, Schema.from_row(Schema.get_model_from_query_id(query_id), [:*], row)}
 

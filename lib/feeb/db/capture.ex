@@ -41,6 +41,8 @@ defmodule Feeb.DB.Capture do
   - An upsert is always recorded as an `"insert"`.
   - A hand-written RETURNING clause other than `RETURNING *` will not work as expected.
   - INSERT OR REPLACE / REPLACE INTO are not supported.
+  - Inserts that write several rows are not supported. They return `{:error, :multiple_results}`
+    after the statement has run, so the caller should roll back.
 
   ## Requirements
 

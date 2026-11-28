@@ -96,6 +96,18 @@ defmodule Feeb.DB.CaptureTest do
       assert [%{"pk" => %{"id" => id}, "row" => %{"id" => id}}] = last_changes()
       assert is_integer(id) and id == post.id
     end
+
+    test "returns an error when it writes several rows", %{shard_id: shard_id} do
+      DB.begin(@context, shard_id, :write)
+      repo_pid = LocalState.get_current_context!().repo_pid
+      bindings = [1, "Post 1", "Body", 2, "Post 2", "Body"]
+
+      # An INSERT with multiple VALUES being inserted isn't supported
+      assert {:error, :multiple_results} ==
+               Feeb.DB.Repo.insert(repo_pid, {:posts, :insert_two_values}, bindings, [])
+
+      assert Process.alive?(repo_pid)
+    end
   end
 
   test "raises and rolls back when the change can't be captured", %{shard_id: shard_id} do
