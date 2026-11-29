@@ -15,6 +15,8 @@ defmodule Feeb.DB.Hooks do
     FeebDB doesn't clean it up. Left open, it stays the current context, and the next commit or
     rollback acts on it instead.
 
+  Use `list/0` to see the registered hooks and `unregister/2` to remove one.
+
   ## `:before_commit`
 
   Runs for every write transaction committed with `DB.commit/0`, except those passing the
@@ -75,18 +77,35 @@ defmodule Feeb.DB.Hooks do
   """
   @spec register(:before_commit | :after_commit | :on_shard_boot, term(), (map() -> term())) ::
           :ok
-  def register(type, id, callback) when type in @types and is_function(callback, 1) do
-    # Serialize registrations on this node, so concurrent calls don't drop each other's hooks
+  def register(type, id, callback) when type in @types and is_function(callback, 1),
+    do: update_hooks(type, &List.keystore(&1, id, 0, {id, callback}))
+
+  @doc """
+  Removes the `type` hook registered under `id`. No-ops if there is no such hook.
+  """
+  @spec unregister(:before_commit | :after_commit | :on_shard_boot, term()) :: :ok
+  def unregister(type, id) when type in @types,
+    do: update_hooks(type, &List.keydelete(&1, id, 0))
+
+  # Serialize changes on this node, so concurrent calls don't drop each other's hooks
+  defp update_hooks(type, change) do
     :global.trans(
       {{__MODULE__, type}, self()},
-      fn ->
-        :persistent_term.put(
-          {__MODULE__, type},
-          List.keystore(get_hooks(type), id, 0, {id, callback})
-        )
-      end,
+      fn -> :persistent_term.put({__MODULE__, type}, change.(get_hooks(type))) end,
       [node()]
     )
+  end
+
+  @doc """
+  Lists every registered hook as `{type, id, callback}`, grouped by type, in the order they run.
+  """
+  @spec list() :: [{:before_commit | :after_commit | :on_shard_boot, term(), (map() -> term())}]
+  def list do
+    Enum.flat_map(@types, fn type ->
+      type
+      |> get_hooks()
+      |> Enum.map(fn {id, callback} -> {type, id, callback} end)
+    end)
   end
 
   @doc false

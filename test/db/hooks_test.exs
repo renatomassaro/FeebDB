@@ -11,7 +11,7 @@ defmodule Feeb.DB.HooksTest do
     on_exit(&TestDB.reset_hooks/0)
   end
 
-  describe "commit hooks" do
+  describe "register/3" do
     test "run in order, with the changes and assigns", %{shard_id: shard_id} do
       test_pid = self()
       Hooks.register(:before_commit, :first, &send(test_pid, {:first, &1}))
@@ -136,6 +136,54 @@ defmodule Feeb.DB.HooksTest do
 
       {:messages, ids} = Process.info(self(), :messages)
       assert Enum.sort(ids) == Enum.to_list(1..20)
+    end
+  end
+
+  describe "list/0" do
+    test "returns every hook, grouped by type, in the order they run" do
+      first = fn _ -> :first end
+      second = fn _ -> :second end
+      boot = fn _ -> :boot end
+
+      Hooks.register(:on_shard_boot, :boot, boot)
+      Hooks.register(:before_commit, :first, first)
+      Hooks.register(:before_commit, :second, second)
+
+      assert Hooks.list() == [
+               {:before_commit, :first, first},
+               {:before_commit, :second, second},
+               {:on_shard_boot, :boot, boot}
+             ]
+    end
+
+    test "returns an empty list when no hooks are registered" do
+      assert Hooks.list() == []
+    end
+  end
+
+  describe "unregister/2" do
+    test "removes only the given hook", %{shard_id: shard_id} do
+      test_pid = self()
+      Hooks.register(:after_commit, :a, fn _ -> send(test_pid, :a) end)
+      Hooks.register(:after_commit, :b, fn _ -> send(test_pid, :b) end)
+      Hooks.register(:before_commit, :a, fn _ -> send(test_pid, :before_a) end)
+
+      assert :ok == Hooks.unregister(:after_commit, :a)
+
+      assert [{:before_commit, :a, _}, {:after_commit, :b, _}] = Hooks.list()
+
+      commit_post(shard_id, 1)
+
+      assert {:messages, [:before_a, :b]} == Process.info(self(), :messages)
+    end
+
+    test "no-ops when the hook isn't registered" do
+      Hooks.register(:after_commit, :a, fn _ -> :a end)
+
+      assert :ok == Hooks.unregister(:after_commit, :unknown)
+      assert :ok == Hooks.unregister(:before_commit, :a)
+
+      assert [{:after_commit, :a, _}] = Hooks.list()
     end
   end
 

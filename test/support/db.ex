@@ -1,5 +1,5 @@
 defmodule Test.Feeb.DB do
-  alias Feeb.DB.{Config, Repo}
+  alias Feeb.DB.{Config, Hooks, Repo}
 
   def on_start do
     delete_all_dbs()
@@ -63,9 +63,8 @@ defmodule Test.Feeb.DB do
   Removes every registered hook.
   """
   def reset_hooks do
-    Enum.each([:before_commit, :after_commit, :on_shard_boot], fn type ->
-      :persistent_term.erase({Feeb.DB.Hooks, type})
-    end)
+    Hooks.list()
+    |> Enum.each(fn {type, id, _callback} -> Hooks.unregister(type, id) end)
   end
 
   def props_path, do: "#{Test.tmp_path()}/db_props"
