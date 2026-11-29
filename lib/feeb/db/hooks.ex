@@ -76,9 +76,16 @@ defmodule Feeb.DB.Hooks do
   @spec register(:before_commit | :after_commit | :on_shard_boot, term(), (map() -> term())) ::
           :ok
   def register(type, id, callback) when type in @types and is_function(callback, 1) do
-    :persistent_term.put(
-      {__MODULE__, type},
-      List.keystore(get_hooks(type), id, 0, {id, callback})
+    # Serialize registrations on this node, so concurrent calls don't drop each other's hooks
+    :global.trans(
+      {{__MODULE__, type}, self()},
+      fn ->
+        :persistent_term.put(
+          {__MODULE__, type},
+          List.keystore(get_hooks(type), id, 0, {id, callback})
+        )
+      end,
+      [node()]
     )
   end
 

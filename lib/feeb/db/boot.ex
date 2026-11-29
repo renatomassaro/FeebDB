@@ -207,47 +207,29 @@ defmodule Feeb.DB.Boot do
     # the templated queries and that should still be fine
   end
 
-  def save_database_metadata(all_models, %{name: ctx_name, domains: ctx_domains}) do
-    # Save models based on their defined context
-    all_models
-    |> Enum.filter(fn {ctx, _} -> ctx == ctx_name end)
-    |> Enum.each(fn {_, modules_details} ->
-      Enum.each(modules_details, fn model ->
-        save_model(model)
-      end)
-    end)
+  def save_database_metadata(all_models, context),
+    do: Enum.each(get_all_context_models(all_models, context), &save_model/1)
 
-    # Copy models from another domain into the context of `ctx_name`
-    # Usage example: Multiplayer/Singleplayer contexts share the Game domain
-    ctx_domains
-    |> Enum.reject(fn entry -> entry == ctx_name end)
-    |> Enum.map(fn domain_name ->
-      all_models
-      |> Enum.filter(fn {ctx, _} -> ctx == domain_name end)
-      |> Enum.each(fn {_, modules_details} ->
-        Enum.each(modules_details, fn {_ctx, model, table, schema} ->
-          # This is the same `model` as above, except that it had its original context name switched
-          # with the `ctx_name` defined in the configuration settings
-          new_model = {ctx_name, model, table, schema}
-          save_model(new_model)
-        end)
-      end)
+  def validate_database(all_models, context_name) do
+    %{capture?: capture?} = context = Config.context(context_name)
+
+    all_models
+    |> get_all_context_models(context)
+    |> Enum.each(fn {_, model, table, _} = model_details ->
+      {:ok, table_info} = Feeb.DB.raw("PRAGMA table_info(#{table})")
+      validate_table_info!(model_details, table_info)
+      # Change capture keys every change by the schema's primary key
+      if capture?, do: validate_primary_keys!(model, table, table_info)
     end)
   end
 
-  def validate_database(all_models, context) do
-    %{domains: domains, capture?: capture?} = Config.context(context)
+  defp get_all_context_models(all_models, %{name: name, domains: domains}) do
+    models_by_context = Map.new(all_models)
 
-    all_models
-    |> Enum.filter(fn {ctx, _} -> ctx in domains end)
-    |> Enum.each(fn {_, modules_details} ->
-      Enum.each(modules_details, fn {_, model, table, _} = model_details ->
-        {:ok, table_info} = Feeb.DB.raw("PRAGMA table_info(#{table})")
-        validate_table_info!(model_details, table_info)
-        # Change capture keys every change by the schema's primary key
-        if capture?, do: validate_primary_keys!(model, table, table_info)
-      end)
-    end)
+    [name | domains]
+    |> Enum.uniq()
+    |> Enum.flat_map(fn source -> Map.get(models_by_context, source, []) end)
+    |> Enum.map(fn {_ctx, model, table, schema} -> {name, model, table, schema} end)
   end
 
   defp validate_table_info!({context, model, _table, schema}, table_info) do
@@ -322,16 +304,21 @@ defmodule Feeb.DB.Boot do
   end
 
   defp has_unique_index?(table, keys) do
-    {:ok, indexes} = Feeb.DB.raw("PRAGMA index_list(#{table})")
+    # This is simply `PRAGMA index_list(#{table})`, but in a more convoluted way so we can work
+    # around index names that might need quoting.
+    {:ok, rows} =
+      Feeb.DB.raw("""
+      SELECT il.name, ii.name
+      FROM pragma_index_list('#{table}') AS il
+      JOIN pragma_index_info(il.name) AS ii
+      WHERE il."unique" = 1 AND il.partial = 0
+      ORDER BY il.name, ii.seqno
+      """)
 
-    Enum.any?(indexes, fn
-      [_, name, 1, _, 0] ->
-        {:ok, columns} = Feeb.DB.raw("PRAGMA index_info(#{name})")
-        Enum.map(columns, fn [_, _, column] -> column end) == keys
-
-      _ ->
-        false
-    end)
+    rows
+    |> Enum.group_by(fn [index, _] -> index end, fn [_, column] -> column end)
+    |> Map.values()
+    |> Enum.member?(keys)
   end
 
   defp save_model({context, model, table, _}) do

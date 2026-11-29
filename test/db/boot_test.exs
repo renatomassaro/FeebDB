@@ -170,6 +170,26 @@ defmodule Feeb.DB.BootTest do
     end
 
     @tag db: :test
+    test "checks the context's models, even when domains don't list it", %{shard_id: shard_id} do
+      DB.begin(:test, shard_id, :write)
+      DB.raw!("DROP TABLE friends")
+      DB.raw!("CREATE TABLE friends (name TEXT, id INTEGER PRIMARY KEY, sibling_count INTEGER)")
+
+      # Pretend that `Sample.Friend` is ia model in the `uncaptured` context. Boot should validate
+      # models for both `:test` and `:uncaptured`.
+      friend = {:uncaptured, Sample.Friend, :friends, Sample.Friend.__schema__()}
+
+      e =
+        assert_raise RuntimeError, fn ->
+          Boot.validate_database([{:uncaptured, [friend]}], :uncaptured)
+        end
+
+      assert e.message =~ "Column order mismatch"
+
+      DB.rollback()
+    end
+
+    @tag db: :test
     test "raises when the primary key does not match the schema", %{shard_id: shard_id} do
       DB.begin(:test, shard_id, :write)
       DB.raw!("DROP TABLE friends")
@@ -188,6 +208,16 @@ defmodule Feeb.DB.BootTest do
       # A UNIQUE index on the schema's keys works in place of a primary key
       DB.raw!("CREATE UNIQUE INDEX friends_id_idx ON friends (id)")
       assert :ok == Boot.validate_database(Boot.get_all_models(), :test)
+
+      # Index names that need quoting work too
+      DB.raw!("DROP INDEX friends_id_idx")
+      DB.raw!(~s|CREATE UNIQUE INDEX "friends-id" ON friends (id)|)
+      assert :ok == Boot.validate_database(Boot.get_all_models(), :test)
+
+      # Partial unique indexes don't count
+      DB.raw!(~s|DROP INDEX "friends-id"|)
+      DB.raw!("CREATE UNIQUE INDEX friends_id_partial_idx ON friends (id) WHERE id > 0")
+      assert_raise RuntimeError, fn -> Boot.validate_database(Boot.get_all_models(), :test) end
 
       DB.rollback()
     end

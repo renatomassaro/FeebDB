@@ -122,6 +122,21 @@ defmodule Feeb.DB.HooksTest do
 
       assert {:messages, [:new_a, :b]} == Process.info(self(), :messages)
     end
+
+    test "concurrent registrations keep every hook", %{shard_id: shard_id} do
+      test_pid = self()
+
+      1..20
+      |> Enum.map(fn id ->
+        Task.async(fn -> Hooks.register(:after_commit, id, fn _ -> send(test_pid, id) end) end)
+      end)
+      |> Task.await_many()
+
+      commit_post(shard_id, 1)
+
+      {:messages, ids} = Process.info(self(), :messages)
+      assert Enum.sort(ids) == Enum.to_list(1..20)
+    end
   end
 
   describe "before_commit errors" do
