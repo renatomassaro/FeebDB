@@ -265,20 +265,11 @@ defmodule Feeb.DB.Boot do
       field_type = type_module.sqlite_type()
 
       case {sqlite_type, field_type} do
-        {"INTEGER", :integer} ->
-          :ok
-
-        {"TEXT", :text} ->
-          :ok
-
-        {"REAL", :real} ->
-          :ok
-
-        {"BLOB", :blob} ->
-          :ok
-
-        _ ->
-          raise "Type mismatch: #{sqlite_type}/#{field_type} for #{field} @ #{model}"
+        {"INTEGER", :integer} -> :ok
+        {"TEXT", :text} -> :ok
+        {"REAL", :real} -> :ok
+        {"BLOB", :blob} -> :ok
+        _ -> raise "Type mismatch: #{sqlite_type}/#{field_type} for #{field} @ #{model}"
       end
     end)
 

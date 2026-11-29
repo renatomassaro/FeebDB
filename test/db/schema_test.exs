@@ -60,7 +60,9 @@ defmodule DB.SchemaTest do
                :enum,
                :enum_nullable,
                :enum_safe_atom,
-               :enum_fn
+               :enum_fn,
+               :binary,
+               :binary_nullable
              ] == AllTypes.__cols__()
     end
   end
