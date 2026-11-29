@@ -1,5 +1,5 @@
 defmodule Test.Feeb.DB do
-  alias Feeb.DB.{Config, Repo}
+  alias Feeb.DB.{Config, Hooks, Repo}
 
   def on_start do
     delete_all_dbs()
@@ -31,6 +31,40 @@ defmodule Test.Feeb.DB do
 
     # We need to close it in order to synchronously finish the migration
     GenServer.call(pid, {:close})
+  end
+
+  @doc """
+  Runs `fun` in a transaction on `{context, shard_id}` and commits it. On a raise, throw or exit,
+  rolls it back and re-raises. Raises a `MatchError` if the commit returns an error.
+  """
+  def with_write({context, shard_id}, fun), do: transaction(context, shard_id, :write, fun)
+  def with_read({context, shard_id}, fun), do: transaction(context, shard_id, :read, fun)
+
+  defp transaction(context, shard_id, type, fun) do
+    Feeb.DB.with_context(fn ->
+      Feeb.DB.begin(context, shard_id, type)
+
+      {:ok, result} =
+        try do
+          result = fun.()
+
+          with :ok <- Feeb.DB.commit(), do: {:ok, result}
+        catch
+          kind, reason ->
+            Feeb.DB.rollback()
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+
+      result
+    end)
+  end
+
+  @doc """
+  Removes every registered hook.
+  """
+  def reset_hooks do
+    Hooks.list()
+    |> Enum.each(fn {type, id, _callback} -> Hooks.unregister(type, id) end)
   end
 
   def props_path, do: "#{Test.tmp_path()}/db_props"
