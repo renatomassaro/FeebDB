@@ -216,7 +216,7 @@ defmodule Feeb.DB.Boot do
     all_models
     |> get_all_context_models(context)
     |> Enum.each(fn {_, model, table, _} = model_details ->
-      {:ok, table_info} = Feeb.DB.raw("PRAGMA table_info(#{table})")
+      {:ok, table_info} = Feeb.DB.raw("PRAGMA table_xinfo(#{table})")
       validate_table_info!(model_details, table_info)
       # Change capture keys every change by the schema's primary key
       if capture?, do: validate_primary_keys!(model, table, table_info)
@@ -238,7 +238,7 @@ defmodule Feeb.DB.Boot do
 
     # Fields found in the database
     table_fields =
-      Enum.map(table_info, fn [_, field, _, _, _, _] ->
+      Enum.map(table_info, fn [_, field, _, _, _, _, _hidden] ->
         String.to_atom(field)
       end)
 
@@ -253,7 +253,7 @@ defmodule Feeb.DB.Boot do
       |> raise()
     end
 
-    Enum.each(table_info, fn [_, field, sqlite_type, _nullable?, _default, _pk?] ->
+    Enum.each(table_info, fn [_, field, sqlite_type, _nullable?, _default, _pk?, _hidden] ->
       # TODO: Validate nullable
       # TODO: Validate PK
       field = String.to_atom(field)
@@ -295,9 +295,9 @@ defmodule Feeb.DB.Boot do
 
     table_keys =
       table_info
-      |> Enum.filter(fn [_, _, _, _, _, pk] -> pk > 0 end)
-      |> Enum.sort_by(fn [_, _, _, _, _, pk] -> pk end)
-      |> Enum.map(fn [_, field, _, _, _, _] -> field end)
+      |> Enum.filter(fn [_, _, _, _, _, pk, _] -> pk > 0 end)
+      |> Enum.sort_by(fn [_, _, _, _, _, pk, _] -> pk end)
+      |> Enum.map(fn [_, field, _, _, _, _, _] -> field end)
 
     if keys != table_keys and not (table_keys == [] and has_unique_index?(table, keys)),
       do: raise("Primary key mismatch: #{inspect(keys)}/#{inspect(table_keys)} @ #{model}")

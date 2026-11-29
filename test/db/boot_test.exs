@@ -190,6 +190,23 @@ defmodule Feeb.DB.BootTest do
     end
 
     @tag db: :test
+    test "raises when table has generated column not listed in the schema", %{shard_id: shard_id} do
+      DB.begin(:test, shard_id, :write)
+      DB.raw!("DROP TABLE friends")
+
+      DB.raw!("""
+      CREATE TABLE friends (
+        id INTEGER PRIMARY KEY, shadow GENERATED ALWAYS AS ('bad'), name TEXT, sibling_count INTEGER
+      )
+      """)
+
+      e = assert_raise RuntimeError, fn -> Boot.validate_database(Boot.get_all_models(), :test) end
+      assert e.message =~ "fields do not match: [:shadow]"
+
+      DB.rollback()
+    end
+
+    @tag db: :test
     test "raises when the primary key does not match the schema", %{shard_id: shard_id} do
       DB.begin(:test, shard_id, :write)
       DB.raw!("DROP TABLE friends")
