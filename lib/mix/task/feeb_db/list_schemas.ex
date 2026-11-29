@@ -48,12 +48,13 @@ defmodule Mix.Tasks.FeebDb.ListSchemas do
         ctx_mods = Map.get(acc, ctx, [])
         Map.put(acc, ctx, [to_string(mod) | ctx_mods] |> Enum.sort())
       end)
+      |> Enum.sort()
 
-    File.write!(@default_target, :json.encode(modules))
+    File.write!(@default_target, :json.encode_key_value_list(modules, &:json.encode_value/2))
 
     total_modules =
       modules
-      |> Map.values()
+      |> Enum.map(fn {_ctx, mods} -> mods end)
       |> List.flatten()
       |> length()
 
