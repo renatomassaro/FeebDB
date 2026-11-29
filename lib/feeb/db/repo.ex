@@ -9,7 +9,8 @@ defmodule Feeb.DB.Repo do
     :path,
     :conn,
     :transaction_id,
-    :capture_failed?
+    :capture_failed?,
+    :log?
   ]
   @enforce_keys List.delete(@struct_keys, [:transaction_id])
   defstruct @struct_keys
@@ -31,11 +32,11 @@ defmodule Feeb.DB.Repo do
   def start_link({_, _, _, _, _} = args),
     do: GenServer.start_link(__MODULE__, args)
 
-  def begin(pid, txn_type) do
+  def begin(pid, txn_type, opts \\ []) do
     with_telemetry(
       :begin,
       fn ->
-        GenServer.call(pid, {:begin, txn_type, Logger.metadata()})
+        GenServer.call(pid, {:begin, txn_type, opts, Logger.metadata()})
       end,
       %{type: txn_type}
     )
@@ -162,7 +163,8 @@ defmodule Feeb.DB.Repo do
           path: path,
           conn: conn,
           transaction_id: nil,
-          capture_failed?: false
+          capture_failed?: false,
+          log?: true
         }
 
         # `repo_config` is metadata that the Schema has access to when building virtual fields
@@ -282,12 +284,14 @@ defmodule Feeb.DB.Repo do
   end
 
   # BEGIN
-  def handle_call({:begin, txn_type, log_meta}, _from, %{transaction_id: nil} = state) do
+  def handle_call({:begin, txn_type, opts, log_meta}, _from, %{transaction_id: nil} = state) do
     start_custom_log_metadata_scope(log_meta)
+    # Reset on every BEGIN so it doesn't leak into the next transaction
+    state = %{state | log?: opts[:log] != false}
 
     ctx = state.context
     shard_id = state.shard_id
-    Logger.debug("[#{ctx}@#{shard_id}] BEGIN")
+    if state.log?, do: Logger.debug("[#{ctx}@#{shard_id}] BEGIN")
 
     {sql, _, _, _} = Query.fetch!({:begin, txn_type})
 
@@ -304,7 +308,7 @@ defmodule Feeb.DB.Repo do
     end
   end
 
-  def handle_call({:begin, _type, log_meta}, _from, state) do
+  def handle_call({:begin, _type, _opts, log_meta}, _from, state) do
     Logger.error("Tried to BEGIN when already in a transaction", log_meta)
     {:reply, {:error, :already_in_transaction}, state}
   end
@@ -325,7 +329,7 @@ defmodule Feeb.DB.Repo do
 
     ctx = state.context
     shard_id = state.shard_id
-    Logger.debug("[#{ctx}@#{shard_id}] COMMIT")
+    if state.log?, do: Logger.debug("[#{ctx}@#{shard_id}] COMMIT")
 
     sql = "COMMIT"
 
@@ -379,7 +383,8 @@ defmodule Feeb.DB.Repo do
     ctx = state.context
     shard_id = state.shard_id
 
-    Logger.debug("[#{ctx}@#{shard_id}] #{inspect(sql)} - #{inspect(bindings_values)}")
+    if state.log? and opts[:log] != false,
+      do: Logger.debug("[#{ctx}@#{shard_id}] #{inspect(sql)} - #{inspect(bindings_values)}")
 
     with {:ok, {stmt, _stmt_sql}} <- prepare_query(state, query_id, sql),
          :ok <- SQLite.bind(stmt, bindings_values),

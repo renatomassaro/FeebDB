@@ -23,6 +23,9 @@ defmodule Feeb.DB do
 
   Writes in a context with capture enabled captures its changes, unless `capture: false` is passed.
   A write with `hooks: false` runs no commit hooks and disables capture.
+
+  Pass `log: false` to skip the debug logs for this transaction (BEGIN, COMMIT and every query in
+  between). It also works on individual queries. Errors are logged either way.
   """
   def begin(context, shard_id, access_type, opts \\ []) do
     transaction_type = opts[:type] || :exclusive
@@ -38,7 +41,7 @@ defmodule Feeb.DB do
 
     # We can't BEGIN EXCLUSIVE in a read-only database
     txn_type = if(access_type == :read, do: :deferred, else: transaction_type)
-    :ok = Repo.begin(get_pid!(), txn_type)
+    :ok = Repo.begin(get_pid!(), txn_type, opts)
   end
 
   @doc """
