@@ -326,7 +326,7 @@ defmodule Feeb.DB do
   def reload(%schema{} = struct) do
     bindings =
       Enum.map(schema.__primary_keys__() || [], fn col_name ->
-        Map.fetch!(struct, col_name)
+        Schema.dump(struct, col_name)
       end)
 
     one({schema.__table__(), :fetch}, bindings)

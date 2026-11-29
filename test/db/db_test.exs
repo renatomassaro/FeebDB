@@ -3,7 +3,7 @@ defmodule Feeb.DBTest do
   alias Feeb.DB, as: DB
   alias Feeb.DB.LocalState
   alias Feeb.DB.Value.NotLoaded
-  alias Sample.{AllTypes, CustomTypes, Friend, OrderItems, Post}
+  alias Sample.{AllTypes, BinaryPK, CustomTypes, Friend, OrderItems, Post}
   alias Sample.Types.TypedID
 
   @context :test
@@ -870,6 +870,20 @@ defmodule Feeb.DBTest do
       assert reloaded_order_item.quantity == 20
     end
 
+    test "reloads schemas with a binary PK", %{shard_id: shard_id} do
+      DB.begin(@context, shard_id, :write)
+
+      # Not valid UTF-8, so it can only be stored as a BLOB
+      id = <<0, 159, 255>>
+
+      binary_pk =
+        %{id: id, name: "ABC"}
+        |> BinaryPK.new()
+        |> DB.insert!()
+
+      assert %BinaryPK{id: ^id, name: "ABC"} = DB.reload(binary_pk)
+    end
+
     test "returns nil when the requested schema is not found", %{shard_id: shard_id} do
       DB.begin(@context, shard_id, :write)
 
@@ -881,6 +895,16 @@ defmodule Feeb.DBTest do
       assert DB.delete!(post)
 
       # Reload won't find it anymore
+      assert DB.reload(post) == nil
+    end
+
+    test "returns nil when the PK is nil", %{shard_id: shard_id} do
+      DB.begin(@context, shard_id, :write)
+
+      # We never called `DB.insert`, so `post.id` is nil
+      post = Post.new(%{title: "ABC", body: "My Body"})
+      assert post.id == nil
+
       assert DB.reload(post) == nil
     end
 

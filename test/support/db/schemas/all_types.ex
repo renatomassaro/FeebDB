@@ -37,6 +37,8 @@ defmodule Sample.AllTypes do
     {:enum_nullable, {:enum, values: ["foo", "bar", "baz"], nullable: true}},
     {:enum_safe_atom, {:enum, values: [:safe, :atom], format: :safe_atom, nullable: true}},
     {:enum_fn, {:enum, values: fn -> [:from, :a, :function] end, nullable: true}},
+    {:binary, :binary},
+    {:binary_nullable, {:binary, nullable: true}},
     {:virtual, {:integer, virtual: true}},
     {:virtual_with_after_read, {:integer, virtual: true, after_read: :load_virtual_integer}}
   ]
@@ -57,7 +59,8 @@ defmodule Sample.AllTypes do
       datetime_utc: DateTime.utc_now(),
       map: %{foo: "bar"},
       list: [1, 2, 3],
-      enum: :one
+      enum: :one,
+      binary: <<0, 1, 2>>
     }
     |> Map.merge(overwrites)
   end

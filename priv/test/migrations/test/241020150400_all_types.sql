@@ -31,5 +31,7 @@ CREATE TABLE all_types (
   enum TEXT,
   enum_nullable TEXT,
   enum_safe_atom TEXT,
-  enum_fn TEXT
+  enum_fn TEXT,
+  binary BLOB,
+  binary_nullable BLOB
 ) STRICT;
