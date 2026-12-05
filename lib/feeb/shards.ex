@@ -26,8 +26,9 @@ defmodule Feeb.Shards do
 
   @doc """
   Brings every shard of every context up to date. It asks each shard's manager to migrate the
-  shard, the same way the manager does before it hands out the shard's first connection. The shard
-  isn't opened for reading or writing, so once this is done only the managers stay around.
+  shard, the same way the manager does before it hands out the shard's first connection, so a
+  shard that isn't loaded runs the `:on_shard_open` hooks first. No connection is opened for
+  reading or writing, so once this is done only the managers stay around.
 
   A shard is migrated anyway the first time it's opened, so this is for when you'd rather migrate
   all of them ahead of traffic, for example as a deploy step. `mix feeb_db.migrate` runs it.
@@ -35,8 +36,9 @@ defmodule Feeb.Shards do
   For each context it creates the context's directory if it's missing, then migrates the setup
   shard, then shard 1 if the context is global (even when its file doesn't exist yet), then every
   shard `list/1` returns. It skips shard -99, which FeebDB's own tests use. A migration that fails
-  makes `migrate/0` raise a `Feeb.DB.MigrationError` that names the shard and the error, and the
-  shards after it are left as they are.
+  makes `migrate/0` raise a `Feeb.DB.MigrationError` that names the shard and the error, and a
+  failing `:on_shard_open` hook makes it fail the same way the hook did. Either way the shards after
+  it are left as they are.
   """
   @spec migrate() :: :ok
   def migrate do
@@ -85,6 +87,7 @@ defmodule Feeb.Shards do
     case Repo.Manager.ensure_migrated(manager_pid) do
       :ok -> :ok
       {:error, %MigrationError{} = error} -> raise error
+      {:error, {kind, reason, stacktrace}} -> :erlang.raise(kind, reason, stacktrace)
     end
   end
 end

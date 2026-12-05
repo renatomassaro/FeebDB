@@ -36,4 +36,4 @@ If you are curious or feeling adventurous, feel free to inspect the code or ask 
 
 FeebDB boots in the background, under `Feeb.DB.Supervisor`, and `Feeb.DB.Boot.wait_boot!/0` waits for that boot to finish. By then the queries are compiled and the schemas have been checked against each context's setup shard, which is shard -1. The boot never opens your application's shards, so it takes the same time whether you have ten shards or ten million.
 
-Each shard is migrated the first time it's opened, for reading or for writing. If you'd rather migrate all of them ahead of time, say as a deploy step, call `Feeb.Shards.migrate/0` or run `mix feeb_db.migrate`. `Feeb.Shards.list/1` lists the ids of a context's shards.
+Each shard is migrated the first time it's opened, for reading or for writing, and again the first time it's opened after each `Feeb.DB.evict/3`. If you'd rather migrate all of them ahead of time, say as a deploy step, call `Feeb.Shards.migrate/0` or run `mix feeb_db.migrate`. `Feeb.Shards.list/1` lists the ids of a context's shards.

@@ -1,6 +1,6 @@
 defmodule Feeb.ShardsSyncTest do
   use Test.Feeb.DBCase, async: false
-  alias Feeb.DB.{MigrationError, Repo}
+  alias Feeb.DB.{Hooks, MigrationError, Repo}
   alias Feeb.DB.Repo.Manager
   alias Feeb.Shards
   alias Test.Feeb.DB, as: TestDB
@@ -78,6 +78,15 @@ defmodule Feeb.ShardsSyncTest do
 
       assert error.message =~ "Unable to migrate shard -1 of context :will_fail"
       assert error.message =~ "no such column: username"
+    end
+
+    test "raises the error of an :on_shard_open hook, before migrating the shard" do
+      replace_contexts(%{hooked: %{shard_type: :dedicated, domains: [:lobby]}})
+      on_exit(&TestDB.reset_hooks/0)
+      Hooks.register(:on_shard_open, :failing, fn _ -> raise "hook failed" end)
+
+      assert_raise RuntimeError, "hook failed", fn -> Shards.migrate() end
+      refute File.exists?(Repo.get_path(:hooked, -1))
     end
   end
 

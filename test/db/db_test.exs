@@ -1,7 +1,8 @@
 defmodule Feeb.DBTest do
   use Test.Feeb.DBCase, async: true
   alias Feeb.DB, as: DB
-  alias Feeb.DB.LocalState
+  alias Feeb.DB.{LocalState, Repo}
+  alias Feeb.DB.Repo.Manager
   alias Feeb.DB.Value.NotLoaded
   alias Sample.{AllTypes, BinaryPK, CustomTypes, Friend, OrderItems, Post}
   alias Sample.Types.TypedID
@@ -193,6 +194,141 @@ defmodule Feeb.DBTest do
       DB.begin(:test, shard_id, :read)
       DB.commit()
       DB.commit()
+    end
+  end
+
+  describe "evict/3" do
+    test "closes the connections, then runs fun with the shard's path",
+         %{shard_id: shard_id} = ctx do
+      test_pid = self()
+      commit_post(shard_id, 1)
+
+      DB.begin(@context, shard_id, :read)
+
+      DB.with_context(fn ->
+        DB.begin(@context, shard_id, :read)
+        assert [%Post{id: 1}] = DB.all(Post)
+        DB.commit()
+      end)
+
+      DB.commit()
+
+      {:ok, manager} = Manager.Registry.fetch(@context, shard_id)
+      repo_pids = :sys.get_state(manager) |> Map.take([:write_1, :read_1, :read_2])
+      assert Enum.all?(repo_pids, fn {_, %{pid: pid}} -> is_pid(pid) end)
+      assert [_ | _] = open_files(ctx.db)
+
+      evict = fn path ->
+        send(test_pid, {:evicting, path, open_files(path)})
+        Enum.each(["", "-wal", "-shm"], &File.rm(path <> &1))
+      end
+
+      assert :ok == DB.evict(@context, shard_id, evict)
+
+      assert_received {:evicting, path, []}
+      assert path == ctx.db
+      refute File.exists?(path)
+
+      assert %{
+               loaded?: false,
+               migrated?: false,
+               write_1: %{pid: nil},
+               read_1: %{pid: nil},
+               read_2: %{pid: nil}
+             } = :sys.get_state(manager)
+
+      assert {:ok, manager} == Manager.Registry.fetch(@context, shard_id)
+
+      DB.begin(@context, shard_id, :read)
+      assert [] == DB.all(Post)
+      DB.commit()
+    end
+
+    test "returns :busy while another process holds a transaction", %{shard_id: shard_id} do
+      test_pid = self()
+
+      spawn(fn ->
+        DB.begin(@context, shard_id, :write)
+        send(test_pid, :began)
+        block_forever()
+      end)
+
+      assert_receive :began
+      assert {:error, :busy} == DB.evict(@context, shard_id, fn _ -> send(test_pid, :evicted) end)
+
+      refute_received :evicted
+      {:ok, manager} = Manager.Registry.fetch(@context, shard_id)
+      assert %{loaded?: true, write_1: %{busy?: true}} = :sys.get_state(manager)
+    end
+
+    test "returns how fun failed or its process died, and the shard stays unloaded",
+         %{shard_id: shard_id} do
+      commit_post(shard_id, 1)
+      {:ok, manager} = Manager.Registry.fetch(@context, shard_id)
+
+      crash_linked = fn _ ->
+        spawn_link(fn -> exit(:linked_crash) end)
+        Process.sleep(:infinity)
+      end
+
+      [
+        {fn _ -> raise "boom" end, :error, %RuntimeError{message: "boom"}},
+        {fn _ -> throw(:boom) end, :throw, :boom},
+        {fn _ -> exit(:busy) end, :exit, :busy},
+        {crash_linked, :exit, :linked_crash}
+      ]
+      |> Enum.each(fn {evict, kind, reason} ->
+        assert {:error, {^kind, ^reason, _stacktrace}} = DB.evict(@context, shard_id, evict)
+        assert %{loaded?: false, write_1: %{pid: nil}} = :sys.get_state(manager)
+        assert {:ok, manager} == Manager.Registry.fetch(@context, shard_id)
+
+        DB.begin(@context, shard_id, :read)
+        assert [%Post{id: 1}] = DB.all(Post)
+        DB.commit()
+      end)
+    end
+
+    test "runs fun again on a shard that is already unloaded", %{shard_id: shard_id} do
+      test_pid = self()
+      commit_post(shard_id, 1)
+
+      assert {:error, {:error, %RuntimeError{}, _}} =
+               DB.evict(@context, shard_id, fn _ -> raise "boom" end)
+
+      assert :ok == DB.evict(@context, shard_id, &send(test_pid, {:evicting, &1}))
+      assert_received {:evicting, _path}
+    end
+
+    test "rolls back and closes a released connection that still has a transaction open",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      commit_post(shard_id, 1)
+      {:ok, manager} = Manager.Registry.fetch(@context, shard_id)
+      %{write_1: %{pid: writer, busy?: false}} = :sys.get_state(manager)
+
+      :ok = Repo.begin(writer, :exclusive)
+
+      {:ok, _} =
+        Repo.raw(writer, "INSERT INTO posts (id, title, body) VALUES (2, 'Post 2', 'Body')", [])
+
+      monitor_ref = Process.monitor(writer)
+
+      evict = fn path -> send(test_pid, {:evicting, open_files(path)}) end
+      {result, log} = with_log(fn -> DB.evict(@context, shard_id, evict) end)
+
+      assert :ok == result
+      assert log =~ "Tried to close a Repo while in a transaction"
+      assert_received {:DOWN, ^monitor_ref, :process, ^writer, :normal}
+      assert_received {:evicting, []}
+      assert {:ok, manager} == Manager.Registry.fetch(@context, shard_id)
+
+      DB.begin(@context, shard_id, :read)
+      assert [%Post{id: 1}] = DB.all(Post)
+      DB.commit()
+    end
+
+    test "returns :not_open when the shard was never opened", %{shard_id: shard_id} do
+      assert {:error, :not_open} == DB.evict(@context, shard_id, fn _ -> :ok end)
     end
   end
 
@@ -1032,5 +1168,11 @@ defmodule Feeb.DBTest do
 
       assert error =~ "Unable to reload; entry not found"
     end
+  end
+
+  defp commit_post(shard_id, id) do
+    DB.begin(@context, shard_id, :write)
+    DB.insert!(Post.new(%{id: id, title: "Post #{id}", body: "Body"}))
+    DB.commit()
   end
 end

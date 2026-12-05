@@ -1,7 +1,7 @@
 defmodule Feeb.DB.Hooks do
   @moduledoc """
-  Hooks let an application or library run its own code when something happens to a connection or
-  a transaction.
+  Hooks let an application or library run its own code when something happens to a shard, a
+  connection or a transaction.
 
   ## Registering a hook
 
@@ -10,7 +10,7 @@ defmodule Feeb.DB.Hooks do
   - Several hooks per type, each under an id. They run in registration order. Registering an id
     again replaces the hook.
   - A hook is only applied after it is registered.
-  - Hooks run in the calling process, except `:on_connection_open`.
+  - Hooks run in the calling process, except `:on_shard_open` and `:on_connection_open`.
   - A hook that opens a transaction must commit or roll it back itself, including when it raises:
     FeebDB doesn't clean it up. Left open, it stays the current context, and the next commit or
     rollback acts on it instead.
@@ -78,6 +78,29 @@ defmodule Feeb.DB.Hooks do
   - Currently only supported for write transactions. This might change in the future, just waiting
     for an use-case to show up.
 
+  ## `:on_shard_open`
+
+  Runs before a shard's first connection, and again before the first connection after each
+  `Feeb.DB.evict/3`. Use it to put the shard's file in place, for example by restoring it from a
+  backup. It may leave the file missing or behind on migrations, because FeebDB migrates whatever
+  is there once the hooks return. `Feeb.Shards.migrate/0` runs it too before migrating a shard that
+  isn't loaded, but it only finds shards whose files are already on disk.
+
+  - The hook must handle a file that is already in place and up to date, which happens after the
+    shard's `Repo.Manager` restarts or after an eviction whose `fun` failed. It also runs for each
+    context's setup shard (-1) while FeebDB boots.
+  - The manager runs it in a new process and waits for it, so the shard's other callers wait too,
+    for as long as it takes. Their queue timeout only starts once the manager serves them, and no
+    lease timeout applies. It must not open transactions on the same shard.
+  - What it returns is ignored. If it raises, throws or exits, or its process dies, the hooks after
+    it don't run and the `Feeb.DB.begin/4` that triggered it fails the same way. The shard stays
+    unloaded, so the next begin, even one that was already waiting, runs the hooks again.
+  - If the hooks succeed but the migration after them fails, the next begin only retries the
+    migration.
+
+  Payload: `%{context: atom, shard_id: integer, path: String.t()}`, where `path` is the shard's
+  database file.
+
   ## `:on_connection_open`
 
   Runs each time a Repo opens a connection to a shard, after FeebDB's own pragmas and before the
@@ -111,9 +134,14 @@ defmodule Feeb.DB.Hooks do
 
   require Logger
 
-  @types [:before_commit, :before_release, :after_commit, :on_connection_open]
+  @types [:before_commit, :before_release, :after_commit, :on_shard_open, :on_connection_open]
 
-  @type type :: :before_commit | :before_release | :after_commit | :on_connection_open
+  @type type ::
+          :before_commit
+          | :before_release
+          | :after_commit
+          | :on_shard_open
+          | :on_connection_open
 
   @doc """
   Registers `callback` as the `type` hook under `id`.
@@ -154,8 +182,9 @@ defmodule Feeb.DB.Hooks do
   end
 
   @doc false
-  def run(type, payload) when type in [:before_commit, :before_release, :on_connection_open],
-    do: run_raising(type, payload)
+  def run(type, payload)
+      when type in [:before_commit, :before_release, :on_shard_open, :on_connection_open],
+      do: run_raising(type, payload)
 
   def run(type, payload), do: run_rescuing(type, payload)
 

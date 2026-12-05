@@ -500,6 +500,177 @@ defmodule Feeb.DB.HooksTest do
     end
   end
 
+  describe "on_shard_open" do
+    test "runs once per load, with the shard's path", %{shard_id: shard_id} = ctx do
+      test_pid = self()
+      on_shard_open(shard_id, &send(test_pid, {:open, &1}))
+
+      commit_post(shard_id, 1)
+      assert [%Post{id: 1}] = TestDB.with_read({@context, shard_id}, &all_posts/0)
+      commit_post(shard_id, 2)
+
+      assert {:messages, [{:open, payload}]} = Process.info(self(), :messages)
+      assert payload == %{context: @context, shard_id: shard_id, path: ctx.db}
+    end
+
+    test "runs again after an eviction", %{shard_id: shard_id} do
+      test_pid = self()
+      on_shard_open(shard_id, fn _ -> send(test_pid, :open) end)
+
+      commit_post(shard_id, 1)
+      assert :ok == DB.evict(@context, shard_id, fn _path -> :ok end)
+      assert [%Post{id: 1}] = TestDB.with_read({@context, shard_id}, &all_posts/0)
+
+      assert {:messages, [:open, :open]} == Process.info(self(), :messages)
+    end
+
+    test "runs before the shard is migrated, also through ensure_migrated/1",
+         %{shard_id: shard_id} = ctx do
+      test_pid = self()
+      File.rm!(ctx.db)
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+      on_shard_open(shard_id, &send(test_pid, {:open, File.exists?(&1.path)}))
+
+      assert :ok == Manager.ensure_migrated(manager)
+      assert %{loaded?: true, migrated?: true} = :sys.get_state(manager)
+      assert [] == TestDB.with_read({@context, shard_id}, &all_posts/0)
+
+      assert {:messages, [{:open, false}]} == Process.info(self(), :messages)
+    end
+
+    @tag capture_log: true
+    test "a migration that fails after the hook doesn't run the hook again",
+         %{shard_id: shard_id} = ctx do
+      test_pid = self()
+      File.rm!(ctx.db)
+      File.mkdir!(ctx.db)
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+      on_shard_open(shard_id, fn _ -> send(test_pid, :open) end)
+
+      assert_raise DB.MigrationError, fn -> DB.begin(@context, shard_id, :write) end
+      refute LocalState.has_current_context?()
+      assert %{loaded?: true, migrated?: false} = :sys.get_state(manager)
+
+      File.rmdir!(ctx.db)
+      commit_post(shard_id, 1)
+
+      assert %{loaded?: true, migrated?: true} = :sys.get_state(manager)
+      assert {:messages, [:open]} == Process.info(self(), :messages)
+    end
+
+    test "raise, throw and exit fail the begin, and the next begin runs it again",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+
+      Enum.each([raise: RuntimeError, throw: :boom, exit: :boom], fn {kind, expected} ->
+        on_shard_open(shard_id, fn _ ->
+          send(test_pid, {:opening, kind})
+          fail(kind)
+        end)
+
+        assert catch_kind(kind, fn -> DB.begin(@context, shard_id, :write) end) == expected
+        assert_received {:opening, ^kind}
+        refute LocalState.has_current_context?()
+        refute :sys.get_state(manager).loaded?
+      end)
+
+      on_shard_open(shard_id, fn _ -> send(test_pid, :opened) end)
+      commit_post(shard_id, 1)
+
+      assert_received :opened
+      assert :sys.get_state(manager).loaded?
+      assert {:ok, manager} == Manager.Registry.fetch(@context, shard_id)
+    end
+
+    test "callers waiting while it fails run it again in turn, and fail the same way",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+
+      on_shard_open(shard_id, fn _ ->
+        send(test_pid, {:opening, self()})
+        receive do: (:fail -> raise "boom")
+      end)
+
+      callers =
+        Enum.map(1..3, fn _ ->
+          Task.async(fn -> catch_kind(:raise, fn -> DB.begin(@context, shard_id, :read) end) end)
+        end)
+
+      Enum.each([2, 1, 0], fn waiting ->
+        assert_receive {:opening, hook_pid}
+        wait_for_fetches(manager, waiting)
+        send(hook_pid, :fail)
+      end)
+
+      assert [RuntimeError, RuntimeError, RuntimeError] == Task.await_many(callers)
+      refute :sys.get_state(manager).loaded?
+
+      on_shard_open(shard_id, fn _ -> send(test_pid, :opened) end)
+      commit_post(shard_id, 1)
+      assert_received :opened
+    end
+
+    test "when its process dies, the begin exits with the same reason and the manager survives",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+
+      on_shard_open(shard_id, fn _ ->
+        spawn_link(fn -> exit(:linked_crash) end)
+        Process.sleep(:infinity)
+      end)
+
+      assert :linked_crash == catch_exit(DB.begin(@context, shard_id, :read))
+
+      on_shard_open(shard_id, fn _ ->
+        send(test_pid, {:opening, self()})
+        Process.sleep(:infinity)
+      end)
+
+      caller = Task.async(fn -> catch_exit(DB.begin(@context, shard_id, :read)) end)
+      assert_receive {:opening, hook_pid}
+      Process.exit(hook_pid, :kill)
+
+      assert :killed == Task.await(caller)
+      assert {:ok, manager} == Manager.Registry.fetch(@context, shard_id)
+      refute :sys.get_state(manager).loaded?
+
+      on_shard_open(shard_id, fn _ -> send(test_pid, :opened) end)
+      commit_post(shard_id, 1)
+      assert_received :opened
+    end
+
+    test "a begin that arrives during an eviction waits for it, then reloads the shard",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      on_shard_open(shard_id, fn _ -> send(test_pid, :open) end)
+
+      commit_post(shard_id, 1)
+      {:ok, manager} = Manager.Registry.fetch(@context, shard_id)
+
+      eviction =
+        Task.async(fn ->
+          DB.evict(@context, shard_id, fn _path ->
+            send(test_pid, {:evicting, self()})
+            receive do: (:finish_eviction -> :ok)
+          end)
+        end)
+
+      assert_receive {:evicting, evicting_pid}
+      reader = Task.async(fn -> TestDB.with_read({@context, shard_id}, &all_posts/0) end)
+      wait_for_fetches(manager, 1)
+
+      refute Task.yield(reader, 0)
+      send(evicting_pid, :finish_eviction)
+
+      assert :ok == Task.await(eviction)
+      assert [%Post{id: 1}] = Task.await(reader)
+      assert {:messages, [:open, :open]} == Process.info(self(), :messages)
+    end
+  end
+
   describe "assigns" do
     test "are dropped on rollback", %{shard_id: shard_id} do
       test_pid = self()
@@ -583,6 +754,13 @@ defmodule Feeb.DB.HooksTest do
     DB.commit()
   end
 
+  defp on_shard_open(shard_id, callback) do
+    Hooks.register(:on_shard_open, :test, fn
+      %{shard_id: ^shard_id} = payload -> callback.(payload)
+      _ -> :ok
+    end)
+  end
+
   defp wait_for_write_queue(manager) do
     if :queue.is_empty(:sys.get_state(manager).write_queue) do
       :timer.sleep(1)
@@ -601,6 +779,15 @@ defmodule Feeb.DB.HooksTest do
     if :sys.get_state(manager).write_1.busy? do
       :timer.sleep(1)
       wait_for_release(manager)
+    end
+  end
+
+  defp wait_for_fetches(manager, count) do
+    {:messages, messages} = Process.info(manager, :messages)
+
+    if Enum.count(messages, &match?({:"$gen_call", _, {:fetch, _, _}}, &1)) < count do
+      :timer.sleep(1)
+      wait_for_fetches(manager, count)
     end
   end
 

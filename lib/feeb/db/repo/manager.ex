@@ -15,13 +15,16 @@ defmodule Feeb.DB.Repo.Manager do
 
   Then, DB.setup_env/3 will proceed and ask for the connection via fetch_connection(pid, type).
 
-  Before it creates the first connection, the manager migrates the shard. It does so on a
-  short-lived SQLite connection of its own, which it closes right after, and it remembers that the
-  shard is migrated so this happens only once. The caller waits for the reply in the meantime, but
-  its repo timeout only starts once it gets a connection, so the migration doesn't count against
-  it. If a migration fails, the manager replies with a `Feeb.DB.MigrationError`, stays up, and tries
-  again on the next request. `ensure_migrated/1` migrates the shard the same way without asking for
-  a connection.
+  Before it creates the first connection, the manager loads the shard and then migrates it. Loading
+  runs the `:on_shard_open` hooks (see `Feeb.DB.Hooks`) so they can put the shard's file in place,
+  in a separate process so a hook that crashes can't take the manager down. Migrating uses a
+  short-lived SQLite connection that the manager closes right after. Both happen once, until
+  `evict/2` unloads the shard. The caller waits for the reply in the meantime, but its lease timeout
+  only starts once it gets a connection, so neither step counts against it. If the hooks fail, the
+  manager replies with the failure and runs them again on the next request. If the migration fails,
+  it replies with a `Feeb.DB.MigrationError`, stays up and retries only the migration on the next
+  request. `ensure_migrated/1` loads and migrates the shard the same way without asking for a
+  connection.
 
   If you look at the state of this module, you'll see it can hold one write connection and up to
   two read connections. For each connection, we store its pid (if any) and whether it's busy.
@@ -48,12 +51,13 @@ defmodule Feeb.DB.Repo.Manager do
 
   use GenServer
   require Logger
-  alias Feeb.DB.{MigrationError, Migrator, Repo}
+  alias Feeb.DB.{Hooks, Isolated, MigrationError, Migrator, Repo}
   alias __MODULE__.RepoEntry
 
   @struct_keys [
     :context,
     :shard_id,
+    :loaded?,
     :migrated?,
     :write_1,
     :read_1,
@@ -99,6 +103,20 @@ defmodule Feeb.DB.Repo.Manager do
     GenServer.call(manager_pid, {:close, repo_pid})
   end
 
+  @doc """
+  Evicts the shard as `Feeb.DB.evict/3` describes, and replies with the same results, except
+  `{:error, :not_open}`, which only `Feeb.DB.evict/3` returns.
+
+  A connection that still has a transaction open is rolled back before it's closed. A Repo that
+  doesn't answer is killed instead, and SQLite then only closes its connection once the garbage
+  collector gets to it, possibly after `fun` has run.
+  """
+  @spec evict(pid(), (String.t() -> term())) ::
+          :ok | {:error, :busy | {:error | :exit | :throw, term(), Exception.stacktrace()}}
+  def evict(manager_pid, fun) when is_function(fun, 1) do
+    GenServer.call(manager_pid, {:evict, fun}, :infinity)
+  end
+
   # Server API
 
   def init({context, shard_id}) do
@@ -109,6 +127,7 @@ defmodule Feeb.DB.Repo.Manager do
     state = %__MODULE__{
       context: context,
       shard_id: shard_id,
+      loaded?: false,
       migrated?: false,
       write_1: RepoEntry.on_start(),
       read_1: RepoEntry.on_start(),
@@ -120,7 +139,7 @@ defmodule Feeb.DB.Repo.Manager do
     {:ok, state}
   end
 
-  def handle_call({:fetch, mode, opts}, caller, %{migrated?: true} = state) do
+  def handle_call({:fetch, mode, opts}, caller, %{loaded?: true, migrated?: true} = state) do
     case fetch_or_create_connection(mode, state, caller, opts) do
       {:ok, repo_pid, new_state} ->
         {:reply, {:ok, repo_pid}, new_state}
@@ -140,20 +159,18 @@ defmodule Feeb.DB.Repo.Manager do
   end
 
   def handle_call({:fetch, _mode, _opts} = fetch_args, caller, state) do
-    case migrate_shard(state) do
-      {:ok, migrated_state} -> handle_call(fetch_args, caller, migrated_state)
-      {:error, _} = error -> {:reply, error, state}
+    case prepare_shard(state) do
+      {:ok, ready_state} -> handle_call(fetch_args, caller, ready_state)
+      {:error, error, new_state} -> {:reply, {:error, error}, new_state}
     end
   end
 
-  def handle_call(:ensure_migrated, _from, %{migrated?: false} = state) do
-    case migrate_shard(state) do
-      {:ok, migrated_state} -> {:reply, :ok, migrated_state}
-      {:error, _} = error -> {:reply, error, state}
+  def handle_call(:ensure_migrated, _from, state) do
+    case prepare_shard(state) do
+      {:ok, ready_state} -> {:reply, :ok, ready_state}
+      {:error, error, new_state} -> {:reply, {:error, error}, new_state}
     end
   end
-
-  def handle_call(:ensure_migrated, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:release, repo_pid}, _from, state) do
     case do_release_connection(state, repo_pid) do
@@ -175,6 +192,17 @@ defmodule Feeb.DB.Repo.Manager do
       e ->
         Logger.error("Unable to close connection from Repo.Manager: #{inspect(e)}")
         {:reply, :error, state}
+    end
+  end
+
+  def handle_call({:evict, fun}, _from, state) do
+    if idle?(state) do
+      path = Repo.get_path(state.context, state.shard_id)
+      closed_state = close_all_connections(state)
+      reply = run_isolated(fn -> fun.(path) end)
+      {:reply, reply, %{closed_state | loaded?: false, migrated?: false}, :hibernate}
+    else
+      {:reply, {:error, :busy}, state}
     end
   end
 
@@ -245,6 +273,82 @@ defmodule Feeb.DB.Repo.Manager do
       nil ->
         {:noreply, state}
     end
+  end
+
+  defp prepare_shard(%{loaded?: false} = state) do
+    case load_shard(state) do
+      {:ok, loaded_state} -> prepare_shard(loaded_state)
+      {:error, error} -> {:error, error, state}
+    end
+  end
+
+  defp prepare_shard(%{migrated?: false} = state) do
+    case migrate_shard(state) do
+      {:ok, migrated_state} -> {:ok, migrated_state}
+      {:error, error} -> {:error, error, state}
+    end
+  end
+
+  defp prepare_shard(state), do: {:ok, state}
+
+  defp load_shard(%{context: context, shard_id: shard_id} = state) do
+    payload = %{context: context, shard_id: shard_id, path: Repo.get_path(context, shard_id)}
+
+    with :ok <- run_isolated(fn -> Hooks.run(:on_shard_open, payload) end) do
+      {:ok, %{state | loaded?: true}}
+    end
+  end
+
+  defp run_isolated(fun) do
+    with {:ok, _} <- Isolated.run(fun) do
+      :ok
+    end
+  end
+
+  defp idle?(state) do
+    not Enum.any?([:write_1, :read_1, :read_2], &fetch_repo_entry!(state, &1).busy?) and
+      :queue.is_empty(state.write_queue) and :queue.is_empty(state.read_queue)
+  end
+
+  defp close_all_connections(state) do
+    Enum.reduce([:write_1, :read_1, :read_2], state, fn key, acc ->
+      case fetch_repo_entry!(acc, key) do
+        %RepoEntry{pid: repo_pid} = repo_entry when is_pid(repo_pid) ->
+          stop_repo(repo_pid)
+          Map.put(acc, key, RepoEntry.on_close(repo_entry))
+
+        %RepoEntry{pid: nil} ->
+          acc
+      end
+    end)
+  end
+
+  defp stop_repo(repo_pid) do
+    monitor_ref = Process.monitor(repo_pid)
+
+    if close_repo(repo_pid) != :ok do
+      Process.unlink(repo_pid)
+      Process.exit(repo_pid, :kill)
+    end
+
+    receive do: ({:DOWN, ^monitor_ref, :process, _, _} -> :ok)
+  end
+
+  defp close_repo(repo_pid) do
+    case Repo.close(repo_pid) do
+      :ok ->
+        :ok
+
+      {:error, :cant_close_with_transaction} ->
+        with :ok <- Repo.rollback(repo_pid) do
+          Repo.close(repo_pid)
+        end
+
+      error ->
+        error
+    end
+  catch
+    :exit, _ -> :error
   end
 
   defp fetch_or_create_connection(:write, state, caller, opts) do

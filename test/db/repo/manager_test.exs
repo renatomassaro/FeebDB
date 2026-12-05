@@ -175,6 +175,15 @@ defmodule Feeb.DB.Repo.ManagerTest do
     end
   end
 
+  describe "evict/2" do
+    test "replies :busy while a caller waits in a queue", %{manager: manager} do
+      queued = {{self(), make_ref()}, System.monotonic_time(:millisecond), :no_timer, []}
+      :sys.replace_state(manager, &%{&1 | read_queue: :queue.in(queued, &1.read_queue)})
+
+      assert {:error, :busy} == Manager.evict(manager, fn _ -> flunk("evicted") end)
+    end
+  end
+
   describe "enqueueing logic" do
     test "fetch_connection/3 returns :timeout when over waiting threshold", %{manager: manager} do
       # The only write connection is blocked

@@ -66,6 +66,25 @@ defmodule Feeb.DB.Repo.Manager.RegistryTest do
     end
   end
 
+  describe "fetch/3" do
+    test "returns the manager without creating one", %{shard_id: shard_id} do
+      assert :error == Registry.fetch(:test, shard_id)
+
+      {:ok, manager_pid} = Registry.fetch_or_create(:test, shard_id)
+      assert {:ok, manager_pid} == Registry.fetch(:test, shard_id)
+    end
+
+    test "returns :error when the cached manager is dead", %{shard_id: shard_id} do
+      {dead_pid, ref} = spawn_monitor(fn -> nil end)
+      assert_receive {:DOWN, ^ref, :process, ^dead_pid, :normal}
+
+      :ets.new(:custom_registry, [:set, :public, :named_table])
+      :ets.insert(:custom_registry, {{:test, shard_id}, dead_pid})
+
+      assert :error == Registry.fetch(:test, shard_id, :custom_registry)
+    end
+  end
+
   describe "handle_call/3" do
     setup do
       # For this kind of test, we use a custom ETS table and make it public (instead of protected).

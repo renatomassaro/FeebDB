@@ -18,9 +18,10 @@ defmodule Feeb.DB do
   also fetch the Repo connection (upon availability; blocking until a connection is made available).
   Once returned, the caller process can perform requests against the shard.
 
-  The first time the shard is opened, its manager migrates it before handing out the connection. If
-  a migration fails, this raises `Feeb.DB.MigrationError`, and the next `begin/4` on the shard tries
-  again.
+  The first time the shard is opened, and the first time after each `evict/3`, its manager runs the
+  `:on_shard_open` hooks and then migrates the shard before handing out the connection. If a hook
+  raises, throws or exits, this fails the same way. If a migration fails, this raises
+  `Feeb.DB.MigrationError`. Either way the next `begin/4` on the shard tries again.
 
   If `access_type` is `:env`, skip the set up process described above and rely on Context (Process
   state) instead.
@@ -46,6 +47,38 @@ defmodule Feeb.DB do
     # We can't BEGIN EXCLUSIVE in a read-only database
     txn_type = if(access_type == :read, do: :deferred, else: transaction_type)
     :ok = Repo.begin(get_pid!(), txn_type, opts)
+  end
+
+  @doc """
+  Evicts the shard so its files can be moved or removed. It closes the shard's connections, calls
+  `fun` with the shard's path and marks the shard as unloaded, so the next transaction on the shard
+  runs the `:on_shard_open` hooks (see `Feeb.DB.Hooks`) and migrates it again.
+
+  The shard's `Repo.Manager` runs `fun` in a new process and waits for it, so a transaction that
+  begins on the shard meanwhile waits too, for as long as `fun` takes. `fun` must not open
+  transactions on this shard. What it returns is ignored. Evicting a shard that is already unloaded
+  still calls `fun`, so a cleanup that failed can be retried.
+
+  Returns `:ok`, or an error tuple in these cases.
+
+  - `{:error, :not_open}` when the shard has no live manager, because it was never opened or its
+    manager died.
+  - `{:error, :busy}` when a connection is in use or a caller is waiting for one. Nothing is closed
+    and `fun` doesn't run.
+  - `{:error, {kind, reason, stacktrace}}` when `fun` raises, throws or exits. If its process dies,
+    `kind` is `:exit` and the stacktrace is empty. The shard is unloaded and its connections closed
+    anyway.
+  """
+  @spec evict(atom(), integer(), (String.t() -> term())) ::
+          :ok
+          | {:error, :not_open | :busy | {:error | :exit | :throw, term(), Exception.stacktrace()}}
+  def evict(context, shard_id, fun) do
+    case Repo.Manager.Registry.fetch(context, shard_id) do
+      {:ok, manager_pid} -> Repo.Manager.evict(manager_pid, fun)
+      :error -> {:error, :not_open}
+    end
+  catch
+    :exit, {:noproc, _} -> {:error, :not_open}
   end
 
   @doc """
@@ -397,6 +430,9 @@ defmodule Feeb.DB do
 
       {:error, %MigrationError{} = error} ->
         raise error
+
+      {:error, {kind, reason, stacktrace}} ->
+        :erlang.raise(kind, reason, stacktrace)
     end
   end
 

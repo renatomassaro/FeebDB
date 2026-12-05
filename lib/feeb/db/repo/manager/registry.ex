@@ -55,6 +55,21 @@ defmodule Feeb.DB.Repo.Manager.Registry do
   defp call_fetch_or_create(context, shard_id, table),
     do: GenServer.call(__MODULE__, {:fetch_or_create, context, shard_id, table})
 
+  @doc """
+  Returns the manager of `{context, shard_id}` without creating one, or `:error` when there is none
+  or it's dead.
+  """
+  @spec fetch(atom(), integer(), atom()) :: {:ok, pid()} | :error
+  def fetch(context, shard_id, table \\ @ets_table) do
+    manager_pid = lookup_manager(context, shard_id, table)
+
+    if is_pid(manager_pid) and Process.alive?(manager_pid) do
+      {:ok, manager_pid}
+    else
+      :error
+    end
+  end
+
   # GenServer
 
   def start_link(_) do
