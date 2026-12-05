@@ -20,7 +20,8 @@ defmodule Feeb.DB.Repo.Manager do
   shard is migrated so this happens only once. The caller waits for the reply in the meantime, but
   its repo timeout only starts once it gets a connection, so the migration doesn't count against
   it. If a migration fails, the manager replies with a `Feeb.DB.MigrationError`, stays up, and tries
-  again on the next request.
+  again on the next request. `ensure_migrated/1` migrates the shard the same way without asking for
+  a connection.
 
   If you look at the state of this module, you'll see it can hold one write connection and up to
   two read connections. For each connection, we store its pid (if any) and whether it's busy.
@@ -86,6 +87,10 @@ defmodule Feeb.DB.Repo.Manager do
     GenServer.call(manager_pid, {:fetch, type, opts}, :infinity)
   end
 
+  def ensure_migrated(manager_pid) do
+    GenServer.call(manager_pid, :ensure_migrated, :infinity)
+  end
+
   def release_connection(manager_pid, repo_pid) do
     GenServer.call(manager_pid, {:release, repo_pid})
   end
@@ -140,6 +145,15 @@ defmodule Feeb.DB.Repo.Manager do
       {:error, _} = error -> {:reply, error, state}
     end
   end
+
+  def handle_call(:ensure_migrated, _from, %{migrated?: false} = state) do
+    case migrate_shard(state) do
+      {:ok, migrated_state} -> {:reply, :ok, migrated_state}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call(:ensure_migrated, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:release, repo_pid}, _from, state) do
     case do_release_connection(state, repo_pid) do

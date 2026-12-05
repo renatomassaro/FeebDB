@@ -40,7 +40,6 @@ defmodule Feeb.DB.Boot do
   ##################################################################################################
   # Functions below this point are internal. They may be public for testing purposes only, but they
   # should not be called directly. Only Boot.run/0 is a valid entrypoint for this module.
-  # One acceptable exception is the `mix feeb_db.migrate` task.
   ##################################################################################################
 
   ##################################################################################################

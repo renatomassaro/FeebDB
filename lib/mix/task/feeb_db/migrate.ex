@@ -1,7 +1,7 @@
 defmodule Mix.Tasks.FeebDb.Migrate do
   use Mix.Task
   require Logger
-  alias Feeb.DB.{Boot, Migrator, Repo}
+  alias Feeb.DB.{Migrator, Repo}
 
   @requirements ["app.config"]
 
@@ -13,6 +13,6 @@ defmodule Mix.Tasks.FeebDb.Migrate do
     Repo.Manager.Supervisor.start_link([])
     Repo.Manager.Registry.start_link([])
 
-    Boot.migrate_shards()
+    Feeb.Shards.migrate()
   end
 end
