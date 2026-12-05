@@ -369,8 +369,7 @@ defmodule Feeb.DB.Repo do
       do: Logger.debug("[#{ctx}@#{shard_id}] #{inspect(sql)} - #{inspect(bindings_values)}")
 
     with {:ok, {stmt, _stmt_sql}} <- prepare_query(state, query_id, sql),
-         :ok <- SQLite.bind(stmt, bindings_values),
-         {:ok, rows} <- SQLite.all(state.conn, stmt) do
+         {:ok, rows} <- SQLite.run_and_release(state.conn, stmt, bindings_values) do
       attrs = %{
         format: opts[:format] || :schema,
         returning: opts[:returning] || false,

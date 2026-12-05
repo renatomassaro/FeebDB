@@ -29,6 +29,10 @@ defmodule Feeb.DB.SQLite do
     end
   end
 
+  @doc """
+  Finalizes a prepared statement. SQLite doesn't fully close a connection until every statement
+  prepared on it is finalized.
+  """
   def release(conn, stmt), do: traced_driver_operation(:release, [conn, stmt])
 
   def raw!(conn, sql) do
@@ -42,6 +46,19 @@ defmodule Feeb.DB.SQLite do
   # TODO: What is the error type? Add typespecs and review Repo code
   def prepare(conn, sql) do
     traced_driver_operation(:prepare, [conn, sql])
+  end
+
+  @doc """
+  Binds `bindings` to `stmt`, runs it and returns `{:ok, rows}` or `{:error, reason}`. The
+  statement is always released afterwards, even when something fails, so it can't keep the
+  connection open after the connection is closed.
+  """
+  def run_and_release(conn, stmt, bindings) do
+    with :ok <- bind(stmt, bindings) do
+      all(conn, stmt)
+    end
+  after
+    release(conn, stmt)
   end
 
   def bind(_, _, []),
