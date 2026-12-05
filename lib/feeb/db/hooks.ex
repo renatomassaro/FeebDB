@@ -44,10 +44,34 @@ defmodule Feeb.DB.Hooks do
         assigns: map
       }
 
+  ## `:before_release`
+
+  Runs right after a successful COMMIT, while the caller still holds the shard's write connection,
+  so no other write can commit on that shard until it returns. That makes it the place for side
+  effects that must follow commit order, like appending each commit to a log. It runs for the same
+  writes as `:before_commit` and gets the same payload as `:after_commit`. Assigns it sets don't
+  reach the `:after_commit` hooks.
+
+  - The data is already committed. Queries run on the held connection outside any transaction, so
+    SQLite runs each one in a transaction of its own, and a write made here commits right away,
+    isn't captured and runs no hooks.
+  - It must not commit, roll back or begin another write on the same shard. That write would wait
+    for the connection this process is holding.
+  - The lease timeout still applies. It counts from when `Feeb.DB.begin/4` got the connection, and
+    is 1 s unless the begin was given a `:timeout`. If the caller dies while the hook runs, the
+    shard's `Repo.Manager` takes the connection back, the write stays committed and the
+    `:after_commit` hooks don't run. A caller that traps exits keeps running past its lease, so
+    another write can commit before its hook returns.
+  - It doesn't run when COMMIT fails or the transaction is rolled back.
+  - If it raises, throws or exits, the remaining `:before_release` hooks are skipped, and
+    `Feeb.DB.commit/0` raises `Feeb.DB.AfterCommitError` once it has released the connection,
+    removed the write's context and run the `:after_commit` hooks.
+
   ## `:after_commit`
 
-  Runs after COMMIT and after the connection is released (so it doesn't hold the shard's write
-  lock). Writes made in this hook are, naturally, a new transaction, and might trigger other hooks.
+  Runs after COMMIT, after the `:before_release` hooks and after the connection is released
+  (so it doesn't hold the shard's write lock). Writes made in this hook are, naturally, a new
+  transaction, and might trigger other hooks.
 
   - If COMMIT itself fails, `Feeb.DB.commit/0` rolls back and returns the error, and the
     `:after_commit` hooks don't run.
@@ -87,9 +111,9 @@ defmodule Feeb.DB.Hooks do
 
   require Logger
 
-  @types [:before_commit, :after_commit, :on_connection_open]
+  @types [:before_commit, :before_release, :after_commit, :on_connection_open]
 
-  @type type :: :before_commit | :after_commit | :on_connection_open
+  @type type :: :before_commit | :before_release | :after_commit | :on_connection_open
 
   @doc """
   Registers `callback` as the `type` hook under `id`.
@@ -130,7 +154,7 @@ defmodule Feeb.DB.Hooks do
   end
 
   @doc false
-  def run(type, payload) when type in [:before_commit, :on_connection_open],
+  def run(type, payload) when type in [:before_commit, :before_release, :on_connection_open],
     do: run_raising(type, payload)
 
   def run(type, payload), do: run_rescuing(type, payload)

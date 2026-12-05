@@ -5,7 +5,7 @@ defmodule Feeb.DB do
   """
 
   require Logger
-  alias Feeb.DB.{Config, Hooks, LocalState, MigrationError, Query, Repo, Schema}
+  alias Feeb.DB.{AfterCommitError, Config, Hooks, LocalState, MigrationError, Query, Repo, Schema}
 
   ##################################################################################################
   # Transaction management
@@ -72,9 +72,16 @@ defmodule Feeb.DB do
   @doc """
   Commits a transaction.
 
-  A write runs the `:before_commit` hooks inside the transaction first, and the `:after_commit`
-  hooks once the connection is released. If a before_commit hook raises, throws or exits, the error
+  A write runs the `:before_commit` hooks inside the transaction first, the `:before_release`
+  hooks right after COMMIT while it still holds the connection, and the `:after_commit` hooks once
+  the connection is released. If a before_commit hook raises, throws or exits, the error
   propagates and the transaction stays open. It is up to the caller to roll it back.
+
+  Something can also fail after a successful COMMIT. A before_release hook can raise, throw or
+  exit, and releasing the connection can fail, for example when the shard's `Repo.Manager` died.
+  FeebDB then still removes the transaction's context and runs the `:after_commit` hooks, and
+  `commit/0` raises `Feeb.DB.AfterCommitError`. The data is committed by then, so don't roll back
+  in response.
 
   It will also release the lock in the Repo connection, allowing other processes to grab it.
 
@@ -82,8 +89,8 @@ defmodule Feeb.DB do
   - There is no open transaction (`:not_in_transaction`).
   - Capture mode is enabled and some changes couldn't be captured (`:capture_failed`).
 
-  Once this function is called, the transaction is over and the connection released. In the event of
-  an error, the transaction will be rolled back.
+  Once it returns or raises `Feeb.DB.AfterCommitError`, the transaction is over and its context is
+  removed. When it returns an error tuple, the transaction was rolled back.
   """
   def commit do
     state = LocalState.get_current_context!()
@@ -94,12 +101,14 @@ defmodule Feeb.DB do
     # Commit
     case Repo.commit(state.repo_pid) do
       :ok ->
+        before_release_result = before_release(hooks_payload)
+
         # Release the connection and remove current context
-        delete_env()
+        release_result = delete_committed_env()
 
         # Run after_commit hooks
         after_commit(hooks_payload)
-        :ok
+        reraise_after_commit_failure(before_release_result, release_result)
 
       {:error, _} = error ->
         # Release the connection on error too, which will trigger a rollback
@@ -129,8 +138,26 @@ defmodule Feeb.DB do
     %{payload | assigns: LocalState.get_current_context!().assigns}
   end
 
+  defp before_release(nil), do: :ok
+
+  defp before_release(payload) do
+    Hooks.run(:before_release, payload)
+  catch
+    kind, reason -> {kind, reason, __STACKTRACE__}
+  end
+
   defp after_commit(nil), do: :ok
   defp after_commit(payload), do: Hooks.run(:after_commit, payload)
+
+  defp reraise_after_commit_failure(before_release_result, release_result) do
+    with :ok <- before_release_result,
+         :ok <- release_result do
+      :ok
+    else
+      {kind, reason, stacktrace} ->
+        reraise AfterCommitError, [kind: kind, reason: reason, stacktrace: stacktrace], stacktrace
+    end
+  end
 
   @doc """
   Rolls back a transaction.
@@ -378,6 +405,15 @@ defmodule Feeb.DB do
     :ok = Repo.Manager.release_connection(state.manager_pid, state.repo_pid)
 
     LocalState.remove_current_context()
+  end
+
+  defp delete_committed_env do
+    delete_env()
+    :ok
+  catch
+    kind, reason ->
+      LocalState.remove_current_context()
+      {kind, reason, __STACKTRACE__}
   end
 
   defp get_pid! do

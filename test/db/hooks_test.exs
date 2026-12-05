@@ -210,6 +210,240 @@ defmodule Feeb.DB.HooksTest do
     end
   end
 
+  describe "before_release" do
+    test "runs before after_commit, with the same payload", %{shard_id: shard_id} do
+      test_pid = self()
+      Hooks.register(:before_commit, :before, fn _ -> DB.assign(:seen_by, :before) end)
+      Hooks.register(:after_commit, :after, &send(test_pid, {:after, &1}))
+      Hooks.register(:before_release, :before_release, &send(test_pid, {:before_release, &1}))
+
+      DB.begin(@context, shard_id, :write)
+      insert_post(1)
+      DB.assign(:note, "hello")
+      DB.commit()
+
+      assert {:messages, [{:before_release, before_release}, {:after, after_commit}]} =
+               Process.info(self(), :messages)
+
+      assert before_release == after_commit
+      assert %{context: @context, shard_id: ^shard_id, capture?: true} = before_release
+      assert before_release.assigns == %{note: "hello", seen_by: :before}
+      assert [%{"t" => "posts", "op" => "insert", "pk" => %{"id" => 1}}] = before_release.changes
+    end
+
+    test "sees the committed data on the held connection, outside a transaction",
+         %{shard_id: shard_id} do
+      test_pid = self()
+
+      Hooks.register(:before_release, :before_release, fn _ ->
+        %{repo_pid: repo_pid} = LocalState.get_current_context!()
+        other_reader = Task.async(fn -> TestDB.with_read({@context, shard_id}, &all_posts/0) end)
+        transaction_id = :sys.get_state(repo_pid).transaction_id
+
+        send(
+          test_pid,
+          {:before_release, repo_pid, transaction_id, all_posts(), Task.await(other_reader)}
+        )
+      end)
+
+      DB.begin(@context, shard_id, :write)
+      %{repo_pid: repo_pid} = LocalState.get_current_context!()
+      insert_post(1)
+
+      assert "" == capture_log(fn -> assert :ok == DB.commit() end)
+      assert_received {:before_release, ^repo_pid, nil, [%Post{id: 1}], [%Post{id: 1}]}
+    end
+
+    test "no other write can commit on the shard until it returns", %{shard_id: shard_id} do
+      test_pid = self()
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+
+      Hooks.register(:before_release, :before_release, fn
+        _ when self() == test_pid ->
+          writer =
+            Task.async(fn ->
+              DB.begin(@context, shard_id, :write, queue_warning_threshold: :infinity)
+              insert_post(2)
+              DB.commit()
+            end)
+
+          wait_for_write_queue(manager)
+          send(test_pid, {:before_release, writer, Task.yield(writer, 0), all_posts()})
+
+        _ ->
+          :ok
+      end)
+
+      commit_post(shard_id, 1)
+
+      assert_received {:before_release, writer, nil, [%Post{id: 1}]}
+      assert :ok == Task.await(writer)
+      assert [%Post{id: 1}, %Post{id: 2}] = TestDB.with_read({@context, shard_id}, &all_posts/0)
+    end
+
+    test "runs on writes without capture", %{shard_id: shard_id} do
+      test_pid = self()
+      Hooks.register(:before_release, :before_release, &send(test_pid, {:before_release, &1}))
+
+      DB.begin(@context, shard_id, :write, capture: false)
+      insert_post(1)
+      DB.commit()
+
+      assert_received {:before_release, %{capture?: false, changes: []}}
+    end
+
+    test "doesn't run on rollbacks, reads, writes without hooks or a failed COMMIT",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      Hooks.register(:before_release, :before_release, fn _ -> send(test_pid, :before_release) end)
+
+      DB.begin(@context, shard_id, :write)
+      insert_post(1)
+      DB.rollback()
+
+      DB.begin(@context, shard_id, :read)
+      DB.commit()
+
+      DB.begin(@context, shard_id, :write, hooks: false)
+      insert_post(1)
+      DB.commit()
+
+      DB.begin(@context, shard_id, :write)
+      insert_post(2)
+      Repo.flag_capture_failed(LocalState.get_current_context!().repo_pid)
+      assert {{:error, :capture_failed}, _log} = with_log(&DB.commit/0)
+
+      refute_received :before_release
+    end
+
+    test "raise, throw and exit release the connection, run after_commit, then raise",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      Hooks.register(:before_release, :failing, fn _ -> fail(Process.get(:fail_with)) end)
+      Hooks.register(:before_release, :later, fn _ -> send(test_pid, :later) end)
+      Hooks.register(:after_commit, :after, fn _ -> send(test_pid, :after) end)
+
+      [
+        raise: {:error, %RuntimeError{message: "boom"}},
+        throw: {:throw, :boom},
+        exit: {:exit, :boom}
+      ]
+      |> Enum.with_index(1)
+      |> Enum.each(fn {{fail_with, {kind, reason}}, id} ->
+        Process.put(:fail_with, fail_with)
+
+        DB.begin(@context, shard_id, :write, queue_timeout: 0)
+        insert_post(id)
+
+        {error, stacktrace} =
+          try do
+            DB.commit()
+          rescue
+            error in DB.AfterCommitError -> {error, __STACKTRACE__}
+          end
+
+        assert %DB.AfterCommitError{kind: ^kind, reason: ^reason} = error
+        assert error.stacktrace == stacktrace
+        assert Enum.any?(stacktrace, &match?({__MODULE__, :fail, 1, _}, &1))
+        assert Exception.message(error) =~ "boom"
+        refute LocalState.has_current_context?()
+        assert_received :after
+      end)
+
+      refute_received :later
+      assert [%{id: 1}, %{id: 2}, %{id: 3}] = TestDB.with_read({@context, shard_id}, &all_posts/0)
+    end
+
+    test "when the caller dies while it runs, the write stays and the connection is released",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      Hooks.register(:after_commit, :after, fn _ -> send(test_pid, :after) end)
+
+      Hooks.register(:before_release, :before_release, fn _ ->
+        send(test_pid, {:before_release, self()})
+        Process.sleep(:infinity)
+      end)
+
+      caller = spawn(fn -> commit_post(shard_id, 1) end)
+      assert_receive {:before_release, ^caller}
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+      Process.exit(caller, :kill)
+      wait_for_release(manager)
+
+      Hooks.unregister(:before_release, :before_release)
+      commit_post(shard_id, 2)
+
+      assert {:messages, [:after]} == Process.info(self(), :messages)
+      assert [%Post{id: 1}, %Post{id: 2}] = TestDB.with_read({@context, shard_id}, &all_posts/0)
+    end
+
+    test "when the lease times out while it runs, the write stays and the connection is released",
+         %{shard_id: shard_id} do
+      test_pid = self()
+      Hooks.register(:after_commit, :after, fn _ -> send(test_pid, :after) end)
+
+      Hooks.register(:before_release, :before_release, fn _ ->
+        send(test_pid, {:before_release, self()})
+        Process.sleep(:infinity)
+      end)
+
+      {caller, monitor_ref} =
+        spawn_monitor(fn ->
+          DB.begin(@context, shard_id, :write, timeout: 500)
+          insert_post(1)
+          DB.commit()
+        end)
+
+      assert_receive {:before_release, ^caller}, 1_000
+      assert_receive {:DOWN, ^monitor_ref, :process, ^caller, :feebdb_repo_timeout}, 5_000
+
+      Hooks.unregister(:before_release, :before_release)
+      DB.begin(@context, shard_id, :write, queue_timeout: 0)
+      insert_post(2)
+      DB.commit()
+
+      assert {:messages, [:after]} == Process.info(self(), :messages)
+      assert [%Post{id: 1}, %Post{id: 2}] = TestDB.with_read({@context, shard_id}, &all_posts/0)
+    end
+
+    test "a release that fails because the manager died still removes the context, then raises",
+         %{shard_id: outer_shard_id} do
+      test_pid = self()
+      {:ok, inner_shard_id, _} = Test.Feeb.DB.Setup.new_test_db(@context)
+      Hooks.register(:after_commit, :after, &send(test_pid, {:after, &1.shard_id}))
+
+      Hooks.register(:before_release, :stop_manager, fn
+        %{shard_id: ^inner_shard_id} -> stop_manager()
+        _ -> :ok
+      end)
+
+      DB.begin(@context, outer_shard_id, :write)
+      insert_post(1)
+      DB.begin(@context, inner_shard_id, :write)
+      insert_post(1)
+
+      error = assert_raise(DB.AfterCommitError, &DB.commit/0)
+      assert %DB.AfterCommitError{kind: :exit, reason: {:noproc, {GenServer, :call, _}}} = error
+      assert Exception.message(error) =~ "the transaction committed"
+
+      assert %{shard_id: ^outer_shard_id} = LocalState.get_current_context!()
+      assert 1 == LocalState.count_open_contexts()
+      insert_post(2)
+      assert :ok == DB.commit()
+
+      assert {:messages, [{:after, ^inner_shard_id}, {:after, ^outer_shard_id}]} =
+               Process.info(self(), :messages)
+
+      {inner_posts, _log} =
+        with_log(fn -> TestDB.with_read({@context, inner_shard_id}, &all_posts/0) end)
+
+      assert [%Post{id: 1}] = inner_posts
+
+      assert [%Post{id: 1}, %Post{id: 2}] =
+               TestDB.with_read({@context, outer_shard_id}, &all_posts/0)
+    end
+  end
+
   describe "after_commit" do
     test "errors are logged and do not stop other hooks or the commit", %{shard_id: shard_id} do
       test_pid = self()
@@ -347,6 +581,27 @@ defmodule Feeb.DB.HooksTest do
     DB.begin(@context, shard_id, :write)
     insert_post(id)
     DB.commit()
+  end
+
+  defp wait_for_write_queue(manager) do
+    if :queue.is_empty(:sys.get_state(manager).write_queue) do
+      :timer.sleep(1)
+      wait_for_write_queue(manager)
+    end
+  end
+
+  defp stop_manager do
+    %{manager_pid: manager_pid, repo_pid: repo_pid} = LocalState.get_current_context!()
+    repo_ref = Process.monitor(repo_pid)
+    :ok = DynamicSupervisor.terminate_child(Manager.Supervisor, manager_pid)
+    receive do: ({:DOWN, ^repo_ref, :process, _, _} -> :ok)
+  end
+
+  defp wait_for_release(manager) do
+    if :sys.get_state(manager).write_1.busy? do
+      :timer.sleep(1)
+      wait_for_release(manager)
+    end
   end
 
   defp fail(:raise), do: raise("boom")
