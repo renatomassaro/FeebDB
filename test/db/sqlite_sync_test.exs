@@ -1,5 +1,6 @@
 defmodule Feeb.DB.SQLiteSyncTest do
   use Test.Feeb.DBCase, async: false
+  alias Feeb.DB.SQLite
   alias Sample.Post
 
   @context :test
@@ -23,6 +24,10 @@ defmodule Feeb.DB.SQLiteSyncTest do
       DB.raw!("SELECT count(*) FROM posts")
       DB.commit()
     end)
+  end
+
+  test "with_file!/3 runs raw/2 without leaving statements behind", %{db: db} do
+    assert_balanced(fn -> SQLite.with_file!(db, :readonly, &SQLite.raw!(&1, "SELECT 1")) end)
   end
 
   defp assert_balanced(fun) do

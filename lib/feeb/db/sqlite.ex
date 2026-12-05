@@ -7,15 +7,66 @@ defmodule Feeb.DB.SQLite do
   require Logger
 
   alias Exqlite.Sqlite3, as: Driver
+  alias Feeb.DB.Isolated
 
   @type conn :: reference()
   @type stmt :: reference()
 
   @default_chunk_size 50
 
-  def open(path) when is_binary(path), do: traced_driver_operation(:open, [path])
+  def open(path, opts \\ []) when is_binary(path), do: traced_driver_operation(:open, [path, opts])
 
   def close(conn), do: traced_driver_operation(:close, [conn])
+
+  @doc """
+  Opens the SQLite file at `path` in a new process, calls `fun` there with the connection, closes
+  the connection and returns what `fun` returned. Whatever `fun` raises, throws or exits with is
+  raised again in the caller with its original stacktrace, and exit signals sent to the new process
+  never reach the caller.
+
+  `mode` is `:readwrite`, which creates the file if it's missing, or `:readonly`, which raises
+  instead.
+
+  `fun` must release every statement it prepares, or the file stays open after this returns, until
+  the garbage collector finalizes them. `raw/2` and `run_and_release/3` release their own
+  statements.
+  """
+  @spec with_file!(String.t(), :readwrite | :readonly, (conn() -> result)) :: result
+        when result: term()
+  def with_file!(path, mode, fun) when mode in [:readwrite, :readonly] do
+    run = fn ->
+      conn = open_file!(path, mode)
+
+      try do
+        fun.(conn)
+      after
+        close(conn)
+      end
+    end
+
+    case Isolated.run(run) do
+      {:ok, result} -> result
+      {:error, {kind, reason, stacktrace}} -> :erlang.raise(kind, reason, stacktrace)
+    end
+  end
+
+  defp open_file!(path, mode) do
+    case open(path, mode: mode) do
+      {:ok, conn} ->
+        conn
+
+      {:error, reason} ->
+        raise "Unable to open #{path} (#{mode}): #{open_error(path, reason)}"
+    end
+  end
+
+  defp open_error(path, reason) do
+    cond do
+      File.exists?(path) -> inspect(reason)
+      File.dir?(Path.dirname(path)) -> "the file does not exist"
+      :else -> "its directory does not exist"
+    end
+  end
 
   def exec(conn, sql), do: traced_driver_operation(:execute, [conn, sql])
 

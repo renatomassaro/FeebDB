@@ -25,6 +25,21 @@ defmodule Test.Utils do
   end
 
   @doc """
+  Returns the files this OS process has open whose path starts with `path`, which includes a SQLite
+  file's `-wal` and `-shm`. An empty list means no connection to the file is open.
+  """
+  def open_files(path) do
+    "/proc/self/fd"
+    |> File.ls!()
+    |> Enum.map(&File.read_link("/proc/self/fd/#{&1}"))
+    |> Enum.flat_map(fn
+      {:ok, target} -> [target]
+      {:error, _} -> []
+    end)
+    |> Enum.filter(&String.starts_with?(&1, path))
+  end
+
+  @doc """
   Starts a receive block that will hang indefinitely. This is used for spawned processes that should
   remain alive until the end of the test suite to avoid flakes.
   """

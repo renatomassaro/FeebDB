@@ -108,6 +108,53 @@ defmodule Feeb.DB.SQLiteTest do
     end
   end
 
+  describe "with_file!/3" do
+    test "returns what fun returns, with the connection fully closed", %{db: db} do
+      path = db <> ".other"
+
+      result =
+        SQLite.with_file!(path, :readwrite, fn conn ->
+          :ok = SQLite.exec(conn, "PRAGMA journal_mode=wal")
+          :ok = SQLite.exec(conn, "CREATE TABLE numbers (n INTEGER)")
+          :ok = SQLite.exec(conn, "INSERT INTO numbers (n) VALUES (1)")
+          assert File.exists?(path <> "-wal")
+          SQLite.raw!(conn, "SELECT n FROM numbers")
+        end)
+
+      assert [[1]] == result
+      assert [] == open_files(path)
+      refute File.exists?(path <> "-wal")
+      assert [[1]] == SQLite.with_file!(path, :readonly, &SQLite.raw!(&1, "SELECT n FROM numbers"))
+    end
+
+    test "raises, throws and exits in the caller like fun did", %{db: db} do
+      path = db <> ".other"
+
+      {error, stacktrace} =
+        try do
+          SQLite.with_file!(path, :readwrite, fn _ -> raise "boom" end)
+        rescue
+          error -> {error, __STACKTRACE__}
+        end
+
+      assert %RuntimeError{message: "boom"} == error
+      assert [{__MODULE__, _, _, _} | _] = stacktrace
+      assert :boom == catch_throw(SQLite.with_file!(path, :readwrite, fn _ -> throw(:boom) end))
+      assert :boom == catch_exit(SQLite.with_file!(path, :readwrite, fn _ -> exit(:boom) end))
+      assert [] == open_files(path)
+    end
+
+    test "raises on a missing file opened read-only, without creating it", %{db: db} do
+      path = db <> ".missing"
+
+      assert_raise RuntimeError, ~r/does not exist/, fn ->
+        SQLite.with_file!(path, :readonly, fn _ -> :ok end)
+      end
+
+      refute File.exists?(path)
+    end
+  end
+
   describe "exec/2" do
     test "works as expected", %{c: c} do
       # NOTE: `exec/2` is the same as `perform/2` but with raw queries instead
