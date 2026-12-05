@@ -21,9 +21,15 @@ defmodule Feeb.DB.SQLite do
 
   def raw(conn, sql) do
     with {:ok, stmt} <- prepare(conn, sql) do
-      all(conn, stmt)
+      try do
+        all(conn, stmt)
+      after
+        release(conn, stmt)
+      end
     end
   end
+
+  def release(conn, stmt), do: traced_driver_operation(:release, [conn, stmt])
 
   def raw!(conn, sql) do
     {:ok, r} = raw(conn, sql)

@@ -30,7 +30,7 @@ defmodule Mix.Tasks.FeebDb.DumpSchemas do
     {:ok, conn} = SQLite.open(@tmp_db)
     SQLite.raw!(conn, "PRAGMA synchronous=0")
 
-    {:needs_migration, migrations} = Migrator.get_migration_status(conn, context, :readwrite)
+    {:needs_migration, migrations} = Migrator.get_migration_status(conn, context)
 
     :ok = Migrator.migrate(conn, migrations)
 

@@ -1,7 +1,8 @@
 defmodule Feeb.DB.MigratorTest do
   use Test.Feeb.DBCase, async: true
-  alias Feeb.DB.{Migrator, SQLite}
+  alias Feeb.DB.{Migrator, Repo, SQLite}
   alias Feeb.DB, as: DB
+  alias Test.Feeb.DB, as: TestDB
   # TODO: Move metadata tests to its own module
 
   @moduletag db: :raw
@@ -57,7 +58,7 @@ defmodule Feeb.DB.MigratorTest do
     end
   end
 
-  describe "migrates automatically on Repo start (lobby)" do
+  describe "migrates automatically the first time a shard is opened (lobby)" do
     @tag capture_log: true
     test "lobby - with readwrite connection", %{shard_id: shard_id} do
       :ok = DB.begin(:lobby, shard_id, :write)
@@ -76,6 +77,71 @@ defmodule Feeb.DB.MigratorTest do
       refute {:ok, []} == DB.raw("pragma table_info(sessions)")
     end
 
+    @tag capture_log: true
+    test "lobby - with readonly connection, on an outdated shard", %{shard_id: shard_id} do
+      TestDB.migrate_to_v1(:lobby, shard_id)
+
+      :ok = DB.begin(:lobby, shard_id, :read)
+
+      refute {:ok, []} == DB.raw("pragma table_info(sessions)")
+      assert {:ok, [["lobby", 2]]} == DB.raw("select * from __db_migrations_summary")
+      assert :ok == DB.commit()
+    end
+
+    @tag capture_log: true
+    test "read succeeds when migration takes longer than the repo timeout", %{shard_id: shard_id} do
+      path = TestDB.migrate_to_v1(:lobby, shard_id)
+      {:ok, manager} = Repo.Manager.Registry.fetch_or_create(:lobby, shard_id)
+      {:ok, lock} = SQLite.open(path)
+      :ok = SQLite.exec(lock, "BEGIN EXCLUSIVE")
+
+      read =
+        Task.async(fn ->
+          TestDB.with_read({:lobby, shard_id}, fn ->
+            DB.raw!("select * from __db_migrations_summary")
+          end)
+        end)
+
+      Process.sleep(1_200)
+      :ok = SQLite.close(lock)
+
+      assert [["lobby", 2]] == Task.await(read)
+      assert Process.alive?(manager)
+    end
+
+    @tag capture_log: true
+    test "callers waiting for the migration don't spend their timeouts on it",
+         %{shard_id: shard_id} do
+      path = TestDB.migrate_to_v1(:lobby, shard_id)
+      {:ok, manager} = Repo.Manager.Registry.fetch_or_create(:lobby, shard_id)
+      {:ok, lock} = SQLite.open(path)
+      :ok = SQLite.exec(lock, "BEGIN EXCLUSIVE")
+      opts = [timeout: 100, queue_timeout: 100]
+
+      writes =
+        Enum.map(1..3, fn _ ->
+          Task.async(fn ->
+            DB.begin(:lobby, shard_id, :write, opts)
+            DB.commit()
+          end)
+        end)
+
+      await_waiting_callers(manager, 2)
+
+      read =
+        Task.async(fn ->
+          DB.begin(:lobby, shard_id, :read, opts)
+          DB.commit()
+        end)
+
+      await_waiting_callers(manager, 3)
+      Process.sleep(200)
+      :ok = SQLite.close(lock)
+
+      assert [:ok, :ok, :ok] == Task.await_many(writes)
+      assert :ok == Task.await(read)
+    end
+
     test "saas_prod_two", %{shard_id: shard_id} do
       :ok = DB.begin(:saas_prod_two, shard_id, :write)
 
@@ -91,15 +157,38 @@ defmodule Feeb.DB.MigratorTest do
     @tag capture_log: true
     test "returns the expected status", %{conn: conn} do
       # The lobby DB is at the zeroth migration and needs to be migrated
-      assert {:needs_migration, [{:lobby, 0, 2}]} ==
-               Migrator.get_migration_status(conn, :lobby, :readwrite)
+      assert {:needs_migration, [{:lobby, 0, 2}]} == Migrator.get_migration_status(conn, :lobby)
 
       # Let's migrate it
       assert :ok == Migrator.migrate(conn, [{:lobby, 0, 2}])
 
       # We are now fully migrated at v2
       assert %{lobby: 2} == Migrator.Metadata.summarize_migrations(conn, :lobby)
-      assert :migrated == Migrator.get_migration_status(conn, :lobby, :readwrite)
+      assert :migrated == Migrator.get_migration_status(conn, :lobby)
+    end
+  end
+
+  describe "migrate_shard/2" do
+    @tag capture_log: true
+    test "sets up a new shard, applies every migration and leaves it in WAL mode",
+         %{shard_id: shard_id} do
+      assert :ok == Migrator.migrate_shard(:lobby, shard_id)
+
+      assert %{lobby: 2} == TestDB.summarize_migrations(:lobby, shard_id)
+
+      path = Repo.get_path(:lobby, shard_id)
+      {:ok, conn} = SQLite.open(path)
+      assert [["wal"]] == SQLite.raw!(conn, "PRAGMA journal_mode")
+      :ok = SQLite.close(conn)
+    end
+
+    @tag capture_log: true
+    test "leaves a shard that is ahead of the code as it is", %{shard_id: shard_id} do
+      :ok = Migrator.migrate_shard(:lobby, shard_id)
+      Migrator.cache_latest_version(:lobby, 1, :process)
+
+      assert :ok == Migrator.migrate_shard(:lobby, shard_id)
+      assert %{lobby: 2} == TestDB.summarize_migrations(:lobby, shard_id)
     end
   end
 
@@ -184,6 +273,17 @@ defmodule Feeb.DB.MigratorTest do
 
       # And also in the actual function
       assert DB.Migrator.get_latest_version(:lobby) == 2
+    end
+  end
+
+  defp await_waiting_callers(manager, count) do
+    case Process.info(manager, :message_queue_len) do
+      {:message_queue_len, ^count} ->
+        :ok
+
+      _ ->
+        Process.sleep(5)
+        await_waiting_callers(manager, count)
     end
   end
 end

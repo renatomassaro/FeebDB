@@ -91,7 +91,6 @@ defmodule Feeb.DB.HooksTest do
       Hooks.register(:before_commit, :before, fn _ -> send(test_pid, :before) end)
       Hooks.register(:after_commit, :after, fn _ -> send(test_pid, :after) end)
 
-      # This shard doesn't exist yet, so the read migrates it first using a write connection
       assert [] == TestDB.with_read({@context, shard_id + 1_000_000}, &all_posts/0)
 
       refute_received :before
@@ -143,16 +142,16 @@ defmodule Feeb.DB.HooksTest do
     test "returns every hook, grouped by type, in the order they run" do
       first = fn _ -> :first end
       second = fn _ -> :second end
-      boot = fn _ -> :boot end
+      later = fn _ -> :later end
 
-      Hooks.register(:on_shard_boot, :boot, boot)
+      Hooks.register(:after_commit, :later, later)
       Hooks.register(:before_commit, :first, first)
       Hooks.register(:before_commit, :second, second)
 
       assert Hooks.list() == [
                {:before_commit, :first, first},
                {:before_commit, :second, second},
-               {:on_shard_boot, :boot, boot}
+               {:after_commit, :later, later}
              ]
     end
 

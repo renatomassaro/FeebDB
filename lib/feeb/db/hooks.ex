@@ -1,7 +1,6 @@
 defmodule Feeb.DB.Hooks do
   @moduledoc """
-  Hooks allow an application or library to run custom code as a response to events that happen to
-  a shard or a transaction.
+  Hooks let an application or library run its own code when something happens in a transaction.
 
   ## Registering a hook
 
@@ -53,21 +52,11 @@ defmodule Feeb.DB.Hooks do
     `:after_commit` hooks don't run.
   - Currently only supported for write transactions. This might change in the future, just waiting
     for an use-case to show up.
-
-  ## `:on_shard_boot`
-
-  Runs once per shard during `Feeb.DB.Boot.run/0`, inside the boot's write transaction on that
-  shard, after its migrations.
-
-  In the event of errors, the boot transaction still commits with what the hook wrote on it before
-  failing.
-
-  Payload: `%{context: atom, shard_id: integer, capture?: boolean}`
   """
 
   require Logger
 
-  @types [:before_commit, :after_commit, :on_shard_boot]
+  @types [:before_commit, :after_commit]
 
   @doc """
   Registers `callback` as the `type` hook under `id`.
@@ -75,15 +64,14 @@ defmodule Feeb.DB.Hooks do
   If `id` is new, the hook will be registered after previously registered ones under the same
   `type`. Otherwise, it will replace the position of the previously registered `id`.
   """
-  @spec register(:before_commit | :after_commit | :on_shard_boot, term(), (map() -> term())) ::
-          :ok
+  @spec register(:before_commit | :after_commit, term(), (map() -> term())) :: :ok
   def register(type, id, callback) when type in @types and is_function(callback, 1),
     do: update_hooks(type, &List.keystore(&1, id, 0, {id, callback}))
 
   @doc """
   Removes the `type` hook registered under `id`. No-ops if there is no such hook.
   """
-  @spec unregister(:before_commit | :after_commit | :on_shard_boot, term()) :: :ok
+  @spec unregister(:before_commit | :after_commit, term()) :: :ok
   def unregister(type, id) when type in @types,
     do: update_hooks(type, &List.keydelete(&1, id, 0))
 
@@ -99,7 +87,7 @@ defmodule Feeb.DB.Hooks do
   @doc """
   Lists every registered hook as `{type, id, callback}`, grouped by type, in the order they run.
   """
-  @spec list() :: [{:before_commit | :after_commit | :on_shard_boot, term(), (map() -> term())}]
+  @spec list() :: [{:before_commit | :after_commit, term(), (map() -> term())}]
   def list do
     Enum.flat_map(@types, fn type ->
       type

@@ -15,6 +15,14 @@ defmodule Feeb.DB.Repo.Manager do
 
   Then, DB.setup_env/3 will proceed and ask for the connection via fetch_connection(pid, type).
 
+  Before it creates the first connection, the manager migrates the shard. It does so on a
+  short-lived SQLite connection of its own, which it closes right after, and it remembers that the
+  shard is migrated so this happens only once. The caller waits for the reply in the meantime, but
+  its repo timeout only starts once it gets a connection, so the migration doesn't count against
+  it. If a migration fails, the manager replies with a `Feeb.DB.MigrationError`, stays up, and tries
+  again on the next request. `ensure_migrated/1` migrates the shard the same way without asking for
+  a connection.
+
   If you look at the state of this module, you'll see it can hold one write connection and up to
   two read connections. For each connection, we store its pid (if any) and whether it's busy.
 
@@ -40,10 +48,19 @@ defmodule Feeb.DB.Repo.Manager do
 
   use GenServer
   require Logger
-  alias Feeb.DB.Repo
+  alias Feeb.DB.{MigrationError, Migrator, Repo}
   alias __MODULE__.RepoEntry
 
-  @struct_keys [:context, :shard_id, :write_1, :read_1, :read_2, :write_queue, :read_queue]
+  @struct_keys [
+    :context,
+    :shard_id,
+    :migrated?,
+    :write_1,
+    :read_1,
+    :read_2,
+    :write_queue,
+    :read_queue
+  ]
   @enforce_keys @struct_keys
   defstruct @struct_keys
 
@@ -70,6 +87,10 @@ defmodule Feeb.DB.Repo.Manager do
     GenServer.call(manager_pid, {:fetch, type, opts}, :infinity)
   end
 
+  def ensure_migrated(manager_pid) do
+    GenServer.call(manager_pid, :ensure_migrated, :infinity)
+  end
+
   def release_connection(manager_pid, repo_pid) do
     GenServer.call(manager_pid, {:release, repo_pid})
   end
@@ -88,6 +109,7 @@ defmodule Feeb.DB.Repo.Manager do
     state = %__MODULE__{
       context: context,
       shard_id: shard_id,
+      migrated?: false,
       write_1: RepoEntry.on_start(),
       read_1: RepoEntry.on_start(),
       read_2: RepoEntry.on_start(),
@@ -98,7 +120,7 @@ defmodule Feeb.DB.Repo.Manager do
     {:ok, state}
   end
 
-  def handle_call({:fetch, mode, opts}, caller, state) do
+  def handle_call({:fetch, mode, opts}, caller, %{migrated?: true} = state) do
     case fetch_or_create_connection(mode, state, caller, opts) do
       {:ok, repo_pid, new_state} ->
         {:reply, {:ok, repo_pid}, new_state}
@@ -116,6 +138,22 @@ defmodule Feeb.DB.Repo.Manager do
         {:reply, :error, new_state}
     end
   end
+
+  def handle_call({:fetch, _mode, _opts} = fetch_args, caller, state) do
+    case migrate_shard(state) do
+      {:ok, migrated_state} -> handle_call(fetch_args, caller, migrated_state)
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call(:ensure_migrated, _from, %{migrated?: false} = state) do
+    case migrate_shard(state) do
+      {:ok, migrated_state} -> {:reply, :ok, migrated_state}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call(:ensure_migrated, _from, state), do: {:reply, :ok, state}
 
   def handle_call({:release, repo_pid}, _from, state) do
     case do_release_connection(state, repo_pid) do
@@ -291,6 +329,19 @@ defmodule Feeb.DB.Repo.Manager do
   defp fetch_queue!(state, queue_key), do: Map.fetch!(state, queue_key)
 
   defp fetch_repo_entry!(state, key), do: Map.fetch!(state, key)
+
+  defp migrate_shard(%{context: context, shard_id: shard_id} = state) do
+    try do
+      Migrator.migrate_shard(context, shard_id)
+      {:ok, %{state | migrated?: true}}
+    rescue
+      error ->
+        reason = Exception.message(error)
+        message = "Unable to migrate shard #{shard_id} of context #{inspect(context)}: #{reason}"
+        log(:error, message, state)
+        {:error, %MigrationError{message: message}}
+    end
+  end
 
   defp establish_connection(%{shard_id: shard_id, context: context} = state, key) do
     mode = if(key == :write_1, do: :readwrite, else: :readonly)

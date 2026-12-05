@@ -5,3 +5,7 @@ end
 defmodule Feeb.DB.CaptureError do
   defexception [:message]
 end
+
+defmodule Feeb.DB.MigrationError do
+  defexception [:message]
+end
