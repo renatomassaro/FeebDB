@@ -68,6 +68,12 @@ defmodule Feeb.DB.SQLite do
     end
   end
 
+  @doc """
+  Replaces the main database of `conn` with an in-memory copy of `bytes`, the full contents of a
+  SQLite file, which the connection can then read and write. Nothing is written back to a file.
+  """
+  def deserialize(conn, bytes), do: traced_driver_operation(:deserialize, [conn, "main", bytes])
+
   def exec(conn, sql), do: traced_driver_operation(:execute, [conn, sql])
 
   def raw(conn, sql) do

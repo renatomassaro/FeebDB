@@ -1,6 +1,6 @@
 defmodule Feeb.DB.SQLiteTest do
   use Test.Feeb.DBCase, async: true
-  alias Feeb.DB.SQLite
+  alias Feeb.DB.{Capture, Snapshot, SQLite}
 
   setup %{db: path} do
     conn = Test.Feeb.DB.Setup.test_conn(path)
@@ -152,6 +152,38 @@ defmodule Feeb.DB.SQLiteTest do
       end
 
       refute File.exists?(path)
+    end
+  end
+
+  describe "deserialize/2" do
+    test "loads a file's bytes into a database that lives in memory", %{db: db} do
+      copy = db <> ".copy"
+      Snapshot.write!(db, copy)
+      {:ok, conn} = SQLite.open(":memory:")
+
+      row = %{
+        "id" => 1,
+        "title" => "Post 1",
+        "body" => "Body",
+        "is_draft" => 0,
+        "inserted_at" => nil,
+        "updated_at" => nil
+      }
+
+      try do
+        assert :ok == SQLite.deserialize(conn, File.read!(copy))
+        assert [[6]] == SQLite.raw!(conn, "SELECT count(*) FROM friends")
+
+        Capture.apply_to!(conn, [
+          %{"t" => "posts", "op" => "insert", "pk" => %{"id" => 1}, "row" => row}
+        ])
+
+        assert [[1]] == SQLite.raw!(conn, "SELECT id FROM posts")
+      after
+        SQLite.close(conn)
+      end
+
+      assert [] == Snapshot.query!(copy, "SELECT id FROM posts", [])
     end
   end
 
