@@ -6,8 +6,17 @@ defmodule Feeb.DB.Config do
   @default_schemas_list_file "priv/feebdb_schemas.json"
 
   def contexts do
-    Application.get_env(:feebdb, :contexts)
-    |> format_contexts()
+    raw_contexts = Application.get_env(:feebdb, :contexts)
+
+    case :persistent_term.get({__MODULE__, :contexts}, nil) do
+      {^raw_contexts, contexts} ->
+        contexts
+
+      _stale_or_missing ->
+        contexts = format_contexts(raw_contexts)
+        :persistent_term.put({__MODULE__, :contexts}, {raw_contexts, contexts})
+        contexts
+    end
   end
 
   def context(name),
