@@ -105,6 +105,46 @@ defmodule Feeb.DB.Migrator do
     end)
   end
 
+  @doc """
+  Migrates the SQLite file at `path` to the latest migrations of `context`, creating the file if
+  it's missing. Returns `:migrated` if it applied any migration, or `:current` if there was nothing
+  to apply, which includes a file migrated by newer code.
+
+  It uses a connection of its own instead of the shard's `Repo.Manager`, and closes it before
+  returning. Like `migrate_shard/2`, it puts the file in WAL mode and enforces foreign keys while
+  migrating, so the file ends up the same as a shard FeebDB migrated itself.
+
+  It never flushes the file to disk, so a power cut can lose the migrations or corrupt the file. To
+  keep them, copy the file with `Feeb.DB.Snapshot.write!/3` and `fsync: true`.
+  """
+  @spec migrate_file!(String.t(), atom()) :: :migrated | :current
+  def migrate_file!(path, context) do
+    SQLite.with_file!(path, :readwrite, fn conn ->
+      :ok = SQLite.exec(conn, "PRAGMA journal_mode=wal")
+      :ok = SQLite.exec(conn, "PRAGMA synchronous=OFF")
+      :ok = SQLite.exec(conn, "PRAGMA foreign_keys=1")
+
+      case pending_migrations(conn, context) do
+        [_ | _] = migrations ->
+          migrate(conn, migrations)
+          :migrated
+
+        [] ->
+          :current
+      end
+    end)
+  end
+
+  defp pending_migrations(conn, context) do
+    case get_migration_status(conn, context) do
+      {:needs_migration, migrations} ->
+        Enum.filter(migrations, fn {_, cur_v, latest_v} -> cur_v < latest_v end)
+
+      :migrated ->
+        []
+    end
+  end
+
   defp migrate_next!(conn, migrations, domain, [v | next_migrations]) do
     apply_migration!(conn, migrations, domain, v)
     Metadata.insert_migration(conn, domain, v)

@@ -1,6 +1,6 @@
 defmodule Feeb.DB.MigratorTest do
   use Test.Feeb.DBCase, async: true
-  alias Feeb.DB.{Migrator, Repo, SQLite}
+  alias Feeb.DB.{Migrator, Repo, Snapshot, SQLite}
   alias Feeb.DB, as: DB
   alias Test.Feeb.DB, as: TestDB
   # TODO: Move metadata tests to its own module
@@ -150,6 +150,45 @@ defmodule Feeb.DB.MigratorTest do
 
       # No tables from `crm` domain were created
       assert {:ok, []} == DB.raw("pragma table_info(crm_contacts)")
+    end
+  end
+
+  describe "migrate_file!/2" do
+    test "creates and migrates a missing file, then finds it current", %{db: db} do
+      path = db <> ".migrated"
+      refute File.exists?(path)
+
+      assert :migrated == Migrator.migrate_file!(path, :test)
+      assert [] == open_files(path)
+      refute File.exists?(path <> "-wal")
+
+      assert :current == Migrator.migrate_file!(path, :test)
+      assert [] == open_files(path)
+
+      latest_version = Migrator.get_latest_version(:test)
+      summary_sql = "SELECT domain, version FROM __db_migrations_summary"
+      assert [["test", latest_version]] == Snapshot.query!(path, summary_sql, [])
+      assert [["wal"]] == Snapshot.query!(path, "PRAGMA journal_mode", [])
+      assert [[0]] == Snapshot.query!(path, "SELECT count(*) FROM posts", [])
+    end
+
+    test "returns :current for a file migrated by newer code", %{db: db} do
+      path = db <> ".migrated"
+      Migrator.migrate_file!(path, :test)
+      bump_sql = "UPDATE __db_migrations_summary SET version = version + 1"
+      SQLite.with_file!(path, :readwrite, &SQLite.raw!(&1, bump_sql))
+
+      assert :current == Migrator.migrate_file!(path, :test)
+    end
+
+    test "raises in the caller when the file can't be opened", %{db: db} do
+      path = db <> ".missing_dir/shard.db"
+
+      assert_raise RuntimeError, ~r/its directory does not exist/, fn ->
+        Migrator.migrate_file!(path, :test)
+      end
+
+      refute File.exists?(Path.dirname(path))
     end
   end
 

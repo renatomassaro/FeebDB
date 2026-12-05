@@ -1,6 +1,6 @@
 defmodule Feeb.DB.SQLiteSyncTest do
   use Test.Feeb.DBCase, async: false
-  alias Feeb.DB.{Snapshot, SQLite}
+  alias Feeb.DB.{Migrator, Snapshot, SQLite}
   alias Sample.Post
 
   @context :test
@@ -14,6 +14,13 @@ defmodule Feeb.DB.SQLiteSyncTest do
 
   def handle_driver_op([:feebdb, :driver_op, op], _measurements, _metadata, test_pid),
     do: send(test_pid, {:driver_op, op})
+
+  test "migrate_file!/2 releases every statement it prepares", %{db: db} do
+    path = db <> ".migrated"
+
+    assert_balanced(fn -> Migrator.migrate_file!(path, @context) end)
+    assert_balanced(fn -> Migrator.migrate_file!(path, @context) end)
+  end
 
   test "Snapshot releases every statement it prepares", %{db: db} do
     dest = db <> ".snapshot"
