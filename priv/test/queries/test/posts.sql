@@ -10,3 +10,6 @@ INSERT OR IGNORE INTO posts (id, title, body) VALUES (?, ?, ?);
 -- :insert_two_values
 -- @bind [:id, :title, :body, :id, :title, :body]
 INSERT INTO posts (id, title, body) VALUES (?, ?, ?), (?, ?, ?);
+
+-- :upsert
+INSERT INTO posts (id, title, body) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET title = excluded.title;

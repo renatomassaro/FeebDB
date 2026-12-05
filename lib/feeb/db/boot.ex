@@ -2,7 +2,7 @@ defmodule Feeb.DB.Boot do
   @moduledoc false
 
   require Logger
-  alias Feeb.DB.{Config, Query, Repo, Schema}
+  alias Feeb.DB.{Capture, Config, Query, Repo, Schema}
 
   @boot_indicator_key :feebdb_finished_booting
 
@@ -213,20 +213,8 @@ defmodule Feeb.DB.Boot do
   end
 
   defp has_unique_index?(table, keys) do
-    # This is simply `PRAGMA index_list(#{table})`, but in a more convoluted way so we can work
-    # around index names that might need quoting.
-    {:ok, rows} =
-      Feeb.DB.raw("""
-      SELECT il.name, ii.name
-      FROM pragma_index_list('#{table}') AS il
-      JOIN pragma_index_info(il.name) AS ii
-      WHERE il."unique" = 1 AND il.partial = 0
-      ORDER BY il.name, ii.seqno
-      """)
-
-    rows
-    |> Enum.group_by(fn [index, _] -> index end, fn [_, column] -> column end)
-    |> Map.values()
+    table
+    |> Capture.unique_indexes(&Feeb.DB.raw!/1)
     |> Enum.member?(keys)
   end
 

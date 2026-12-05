@@ -1,6 +1,6 @@
 defmodule Feeb.DB.SQLiteSyncTest do
   use Test.Feeb.DBCase, async: false
-  alias Feeb.DB.{Migrator, Snapshot, SQLite}
+  alias Feeb.DB.{Capture, Migrator, Snapshot, SQLite}
   alias Sample.Post
 
   @context :test
@@ -33,6 +33,39 @@ defmodule Feeb.DB.SQLiteSyncTest do
       assert_raise RuntimeError, ~r/malformed JSON/, fn ->
         Snapshot.query!(dest, "SELECT json('not json')", [])
       end
+    end)
+  end
+
+  test "Capture.apply!/2 releases every statement it prepares, also when it fails", %{db: db} do
+    replica = db <> ".replica"
+    Migrator.migrate_file!(replica, @context)
+    revision_pk = %{"entry_id" => 1, "revision_id" => 1}
+    revision_row = Map.put(revision_pk, "body", "Body")
+    revision = %{"t" => "revisions", "op" => "insert", "pk" => revision_pk, "row" => revision_row}
+
+    post_row = %{
+      "id" => 1,
+      "title" => "Post",
+      "body" => "Body",
+      "is_draft" => 0,
+      "inserted_at" => nil,
+      "updated_at" => nil
+    }
+
+    post = %{"t" => "posts", "op" => "insert", "pk" => %{"id" => 1}, "row" => post_row}
+    delete = %{"t" => "posts", "op" => "delete", "pk" => %{"id" => 1}}
+
+    assert_balanced(fn -> Capture.apply!(replica, [revision, post, delete]) end)
+
+    [
+      [post, put_in(post, ["row", "is_draft"], "yes")],
+      [post, Map.delete(post, "row")],
+      [revision, %{"t" => "missing", "op" => "delete", "pk" => %{"id" => 1}}]
+    ]
+    |> Enum.each(fn changes ->
+      assert_balanced(fn ->
+        assert_raise RuntimeError, fn -> Capture.apply!(replica, changes) end
+      end)
     end)
   end
 
