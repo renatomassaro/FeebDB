@@ -17,7 +17,7 @@ defmodule Feeb.DB.Repo do
 
   use GenServer
   require Logger
-  alias Feeb.DB.{Capture, Config, LocalState, Query, Schema, SQLite}
+  alias Feeb.DB.{Capture, Config, Hooks, LocalState, Query, Schema, SQLite}
   alias __MODULE__.RepoConfig
 
   @env Mix.env()
@@ -237,6 +237,13 @@ defmodule Feeb.DB.Repo do
       # The hard-coded value is 256MiB.
       # :ok = SQLite.exec(state.conn, "PRAGMA mmap_size=268435456")
     end
+
+    Hooks.run(:on_connection_open, %{
+      context: state.context,
+      shard_id: state.shard_id,
+      mode: state.mode,
+      conn: state.conn
+    })
 
     {:noreply, state}
   end

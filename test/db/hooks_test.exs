@@ -1,7 +1,8 @@
 defmodule Feeb.DB.HooksTest do
   # Not async because hooks are global and run on every commit
   use Test.Feeb.DBCase, async: false
-  alias Feeb.DB.{Hooks, LocalState, Repo}
+  alias Feeb.DB.{Hooks, LocalState, Repo, SQLite}
+  alias Feeb.DB.Repo.Manager
   alias Sample.Post
   alias Test.Feeb.DB, as: TestDB
 
@@ -290,6 +291,52 @@ defmodule Feeb.DB.HooksTest do
       DB.begin(@context, shard_id, :read)
       assert_raise DB.NoWriteTransactionError, fn -> DB.assign(:note, 1) end
       DB.commit()
+    end
+  end
+
+  describe "on_connection_open" do
+    test "runs on each Repo connection, after FeebDB's pragmas", %{shard_id: shard_id, db: db} do
+      test_pid = self()
+
+      Hooks.register(:on_connection_open, :tune, fn %{conn: conn} = payload ->
+        :ok = SQLite.exec(conn, "PRAGMA wal_autocheckpoint=64")
+        :ok = SQLite.exec(conn, "PRAGMA cache_size=100")
+        send(test_pid, {:opened, payload})
+      end)
+
+      Enum.each([:readwrite, :readonly], fn mode ->
+        {:ok, pid} = start_supervised({Repo, {@context, shard_id, db, mode, nil}}, id: mode)
+        conn = :sys.get_state(pid).conn
+
+        assert_receive {:opened,
+                        %{context: @context, shard_id: ^shard_id, mode: ^mode, conn: ^conn}}
+
+        assert [[64]] == SQLite.raw!(conn, "PRAGMA wal_autocheckpoint")
+        assert [[100]] == SQLite.raw!(conn, "PRAGMA cache_size")
+      end)
+    end
+
+    @tag capture_log: true
+    test "one that fails crashes its Repo, and with it the shard's manager and other Repos" do
+      shard_id = System.unique_integer([:positive])
+
+      Hooks.register(:on_connection_open, :failing, fn
+        %{shard_id: ^shard_id, mode: :readonly} -> raise "boom"
+        _ -> :ok
+      end)
+
+      TestDB.with_write({@context, shard_id}, fn -> :ok end)
+
+      {:ok, manager} = Manager.Registry.fetch_or_create(@context, shard_id)
+      %{write_1: %{pid: writer}} = :sys.get_state(manager)
+      manager_ref = Process.monitor(manager)
+      writer_ref = Process.monitor(writer)
+
+      reader = Task.async(fn -> catch_exit(DB.begin(@context, shard_id, :read)) end)
+
+      assert {{%RuntimeError{message: "boom"}, _}, _} = Task.await(reader)
+      assert_receive {:DOWN, ^manager_ref, :process, ^manager, _}
+      assert_receive {:DOWN, ^writer_ref, :process, ^writer, _}
     end
   end
 

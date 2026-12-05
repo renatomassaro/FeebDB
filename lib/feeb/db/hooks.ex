@@ -1,6 +1,7 @@
 defmodule Feeb.DB.Hooks do
   @moduledoc """
-  Hooks let an application or library run its own code when something happens in a transaction.
+  Hooks let an application or library run its own code when something happens to a connection or
+  a transaction.
 
   ## Registering a hook
 
@@ -9,7 +10,7 @@ defmodule Feeb.DB.Hooks do
   - Several hooks per type, each under an id. They run in registration order. Registering an id
     again replaces the hook.
   - A hook is only applied after it is registered.
-  - Hooks run in the calling process.
+  - Hooks run in the calling process, except `:on_connection_open`.
   - A hook that opens a transaction must commit or roll it back itself, including when it raises:
     FeebDB doesn't clean it up. Left open, it stays the current context, and the next commit or
     rollback acts on it instead.
@@ -52,11 +53,43 @@ defmodule Feeb.DB.Hooks do
     `:after_commit` hooks don't run.
   - Currently only supported for write transactions. This might change in the future, just waiting
     for an use-case to show up.
+
+  ## `:on_connection_open`
+
+  Runs each time a Repo opens a connection to a shard, after FeebDB's own pragmas and before the
+  connection runs any query. Use it to tune SQLite for some contexts, like giving a context with
+  many small shards a lower `wal_autocheckpoint` and a `journal_size_limit`. It runs for read-only
+  connections too, after `PRAGMA query_only=1`. Connections FeebDB opens outside a Repo, like the
+  one it migrates a shard on, don't run it.
+
+  The hook gets the raw connection, so nothing FeebDB enforces on queries applies to what it runs.
+
+  - It runs in the Repo's process, which owns the connection.
+  - It should only change connection settings. `Feeb.DB.SQLite.exec/2` suits that, since it leaves
+    no statement behind. A write it makes isn't captured and runs no hooks, and on a read-only
+    connection it fails.
+  - It must release every statement it prepares. A statement left to the garbage collector keeps the
+    shard's files open after the Repo closes, until it's collected.
+  - It must not leave a transaction open, or the Repo's first `BEGIN` fails.
+  - If it raises, throws or exits, the hooks after it don't run and the Repo crashes, which takes
+    down the shard's `Repo.Manager` and its other connections. The `Feeb.DB.begin/4` that got that
+    Repo exits.
+
+  Payload:
+
+      %{
+        context: atom,
+        shard_id: integer,
+        mode: :readwrite | :readonly,
+        conn: Feeb.DB.SQLite.conn()
+      }
   """
 
   require Logger
 
-  @types [:before_commit, :after_commit]
+  @types [:before_commit, :after_commit, :on_connection_open]
+
+  @type type :: :before_commit | :after_commit | :on_connection_open
 
   @doc """
   Registers `callback` as the `type` hook under `id`.
@@ -64,14 +97,14 @@ defmodule Feeb.DB.Hooks do
   If `id` is new, the hook will be registered after previously registered ones under the same
   `type`. Otherwise, it will replace the position of the previously registered `id`.
   """
-  @spec register(:before_commit | :after_commit, term(), (map() -> term())) :: :ok
+  @spec register(type(), term(), (map() -> term())) :: :ok
   def register(type, id, callback) when type in @types and is_function(callback, 1),
     do: update_hooks(type, &List.keystore(&1, id, 0, {id, callback}))
 
   @doc """
   Removes the `type` hook registered under `id`. No-ops if there is no such hook.
   """
-  @spec unregister(:before_commit | :after_commit, term()) :: :ok
+  @spec unregister(type(), term()) :: :ok
   def unregister(type, id) when type in @types,
     do: update_hooks(type, &List.keydelete(&1, id, 0))
 
@@ -87,7 +120,7 @@ defmodule Feeb.DB.Hooks do
   @doc """
   Lists every registered hook as `{type, id, callback}`, grouped by type, in the order they run.
   """
-  @spec list() :: [{:before_commit | :after_commit, term(), (map() -> term())}]
+  @spec list() :: [{type(), term(), (map() -> term())}]
   def list do
     Enum.flat_map(@types, fn type ->
       type
@@ -97,7 +130,9 @@ defmodule Feeb.DB.Hooks do
   end
 
   @doc false
-  def run(:before_commit, payload), do: run_raising(:before_commit, payload)
+  def run(type, payload) when type in [:before_commit, :on_connection_open],
+    do: run_raising(type, payload)
+
   def run(type, payload), do: run_rescuing(type, payload)
 
   defp run_raising(type, payload),
