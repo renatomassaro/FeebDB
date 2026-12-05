@@ -17,14 +17,17 @@ defmodule Feeb.DB.Repo do
 
   use GenServer
   require Logger
-  alias Feeb.DB.{Capture, Config, LocalState, Migrator, Query, Schema, SQLite}
+  alias Feeb.DB.{Capture, Config, LocalState, Query, Schema, SQLite}
   alias __MODULE__.RepoConfig
 
   @env Mix.env()
   @is_test_mode Application.compile_env(:feebdb, :is_test_mode, false)
 
   def get_path(context, shard_id),
-    do: "#{Config.data_dir()}/#{context}/#{shard_id}.db"
+    do: "#{get_context_dir(context)}/#{shard_id}.db"
+
+  def get_context_dir(context),
+    do: "#{Config.data_dir()}/#{context}"
 
   # Callbacks
 
@@ -235,28 +238,7 @@ defmodule Feeb.DB.Repo do
       # :ok = SQLite.exec(state.conn, "PRAGMA mmap_size=268435456")
     end
 
-    {:noreply, state, {:continue, :check_migrations}}
-  end
-
-  def handle_continue(:check_migrations, state) do
-    # TODO: Wrap the migration in a transaction
-    case Migrator.get_migration_status(state.conn, state.context, state.mode) do
-      :migrated ->
-        Logger.info("Shard #{state.shard_id} is already migrated")
-        {:noreply, state}
-
-      {:needs_migration, migrations} ->
-        Logger.info("Needs migration on shard #{state.shard_id}")
-        Migrator.migrate(state.conn, migrations)
-        {:noreply, state}
-
-      :needs_write_access ->
-        Logger.info("Migrating shard #{state.shard_id} via write connection")
-        # This is a FeebDB-initiated write, s owe'll disable capture and hooks
-        Feeb.DB.begin(state.context, state.shard_id, :write, hooks: false)
-        Feeb.DB.commit()
-        {:noreply, state}
-    end
+    {:noreply, state}
   end
 
   def handle_call({:mgt_connection_released}, {caller_pid, _}, state) do

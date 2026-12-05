@@ -5,7 +5,7 @@ defmodule Feeb.DB do
   """
 
   require Logger
-  alias Feeb.DB.{Config, Hooks, LocalState, Query, Repo, Schema}
+  alias Feeb.DB.{Config, Hooks, LocalState, MigrationError, Query, Repo, Schema}
 
   ##################################################################################################
   # Transaction management
@@ -17,6 +17,10 @@ defmodule Feeb.DB do
   It will fetch (or create) the Repo.Manager for the corresponding {context, shard_id}, and it will
   also fetch the Repo connection (upon availability; blocking until a connection is made available).
   Once returned, the caller process can perform requests against the shard.
+
+  The first time the shard is opened, its manager migrates it before handing out the connection. If
+  a migration fails, this raises `Feeb.DB.MigrationError`, and the next `begin/4` on the shard tries
+  again.
 
   If `access_type` is `:env`, skip the set up process described above and rely on Context (Process
   state) instead.
@@ -359,9 +363,14 @@ defmodule Feeb.DB do
   defp setup_env(context, shard_id, type, opts, flags) when type in [:write, :read] do
     # TODO: shard-aware telemetry
     {:ok, manager_pid} = Repo.Manager.Registry.fetch_or_create(context, shard_id)
-    {:ok, repo_pid} = Repo.Manager.fetch_connection(manager_pid, type, opts)
 
-    LocalState.add_context(context, shard_id, {manager_pid, repo_pid, type}, flags)
+    case Repo.Manager.fetch_connection(manager_pid, type, opts) do
+      {:ok, repo_pid} ->
+        LocalState.add_context(context, shard_id, {manager_pid, repo_pid, type}, flags)
+
+      {:error, %MigrationError{} = error} ->
+        raise error
+    end
   end
 
   defp delete_env do

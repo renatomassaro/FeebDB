@@ -1,9 +1,10 @@
 defmodule Feeb.DB.Migrator do
   require Logger
-  alias Feeb.DB.{Config, SQLite}
+  alias Feeb.DB.{Config, Repo, SQLite}
   alias Feeb.DB.Migrator.{Metadata, Parser}
 
   @env Mix.env()
+  @is_test_mode Application.compile_env(:feebdb, :is_test_mode, false)
 
   @doc """
   On application startup, iterate over all the migrations and cache their
@@ -31,41 +32,55 @@ defmodule Feeb.DB.Migrator do
     end)
   end
 
-  # Checks if the DB needs migration, which contexts need migration etc
-  def get_migration_status(conn, context, mode) do
-    setup_check_result =
-      if Metadata.is_set_up?(conn) do
-        :ok
-      else
-        if mode == :readonly do
-          {:error, :needs_write_access}
-        else
-          Metadata.setup(conn)
-          :ok
-        end
+  @doc """
+  Brings shard `shard_id` of `context` up to date, on a connection of its own that is closed before
+  this returns. It sets up the migration metadata if the shard doesn't have it yet, then applies
+  every migration the shard is behind on.
+
+  The connection enforces foreign keys and uses the same `synchronous` setting as the shard's repos,
+  so a migration behaves as it would on a repo. It also puts the shard in WAL mode, so the repos that
+  open the shard right afterwards don't race each other to switch it.
+
+  It raises if a migration fails. The connection is closed anyway, which rolls the failed migration
+  back.
+  """
+  def migrate_shard(context, shard_id) do
+    path = Repo.get_path(context, shard_id)
+    {:ok, conn} = SQLite.open(path)
+
+    try do
+      Repo.conditional_pragma_based_on_env(conn, @env, @is_test_mode)
+      :ok = SQLite.exec(conn, "PRAGMA journal_mode=wal")
+      :ok = SQLite.exec(conn, "PRAGMA foreign_keys=1")
+
+      case get_migration_status(conn, context) do
+        :migrated -> :ok
+        {:needs_migration, migrations} -> migrate(conn, migrations)
       end
+    after
+      SQLite.close(conn)
+    end
+  end
 
-    case setup_check_result do
-      :ok ->
-        conn
-        |> Metadata.summarize_migrations(context)
-        |> Enum.reduce({:migrated, []}, fn {domain, v}, acc ->
-          latest_version = get_latest_version(domain)
+  def get_migration_status(conn, context) do
+    if not Metadata.is_set_up?(conn),
+      do: Metadata.setup(conn)
 
-          if latest_version == v do
-            acc
-          else
-            {_, acc_migs} = acc
-            {:needs_migration, [{domain, v, latest_version} | acc_migs]}
-          end
-        end)
-        |> case do
-          {:migrated, []} -> :migrated
-          {:needs_migration, migs} -> {:needs_migration, migs}
-        end
+    conn
+    |> Metadata.summarize_migrations(context)
+    |> Enum.reduce({:migrated, []}, fn {domain, v}, acc ->
+      latest_version = get_latest_version(domain)
 
-      {:error, :needs_write_access} ->
-        :needs_write_access
+      if latest_version == v do
+        acc
+      else
+        {_, acc_migs} = acc
+        {:needs_migration, [{domain, v, latest_version} | acc_migs]}
+      end
+    end)
+    |> case do
+      {:migrated, []} -> :migrated
+      {:needs_migration, migs} -> {:needs_migration, migs}
     end
   end
 

@@ -1,5 +1,5 @@
 defmodule Test.Feeb.DB do
-  alias Feeb.DB.{Config, Hooks, Repo}
+  alias Feeb.DB.{Config, Hooks, Migrator, Repo, SQLite}
 
   def on_start do
     delete_all_dbs()
@@ -24,13 +24,46 @@ defmodule Test.Feeb.DB do
   Given the following shard_id, make sure it is migrated
   """
   def ensure_migrated(context, shard_id) do
+    :ok = Migrator.migrate_shard(context, shard_id)
+  end
+
+  @doc """
+  Migrates shard `shard_id` of `context` to the first migration of the context's domain, creating
+  the shard if needed. The context must have a single domain, and the shard must have no migrations
+  applied yet. Returns the shard's path.
+  """
+  def migrate_to_v1(context, shard_id) do
+    [domain] = Config.context(context).domains
     path = Repo.get_path(context, shard_id)
+    {:ok, conn} = SQLite.open(path)
+    Migrator.Metadata.setup(conn)
 
-    # The repo will automatically set up and migrate (if needed)
-    {:ok, pid} = Repo.start_link({context, shard_id, path, :readwrite, nil})
+    first_migration_only =
+      Migrator.get_all_migrations()
+      |> Map.update!(domain, &Map.take(&1, [1]))
 
-    # We need to close it in order to synchronously finish the migration
-    GenServer.call(pid, {:close})
+    Migrator.cache_all_migrations(first_migration_only, :process)
+
+    try do
+      :ok = Migrator.migrate(conn, [{domain, 0, 1}])
+    after
+      Process.delete({:migrator, :all_migrations})
+      :ok = SQLite.close(conn)
+    end
+
+    path
+  end
+
+  @doc """
+  Returns the migrations applied to shard `shard_id` of `context`, per domain, reading them on a
+  connection of its own.
+  """
+  def summarize_migrations(context, shard_id) do
+    path = Repo.get_path(context, shard_id)
+    {:ok, conn} = SQLite.open(path)
+    summary = Migrator.Metadata.summarize_migrations(conn, context)
+    :ok = SQLite.close(conn)
+    summary
   end
 
   @doc """
@@ -65,6 +98,18 @@ defmodule Test.Feeb.DB do
   def reset_hooks do
     Hooks.list()
     |> Enum.each(fn {type, id, _callback} -> Hooks.unregister(type, id) end)
+  end
+
+  @doc """
+  Adds context `name`, configured with `config`, to the contexts until the test ends. Call it from
+  the test process, since it registers the `on_exit/1` callback that puts the original contexts
+  back.
+  """
+  def add_context(name, config) do
+    original_contexts = Application.get_env(:feebdb, :contexts)
+    ExUnit.Callbacks.on_exit(fn -> Application.put_env(:feebdb, :contexts, original_contexts) end)
+    contexts = Map.put(original_contexts, name, config)
+    Application.put_env(:feebdb, :contexts, contexts)
   end
 
   def props_path, do: "#{Test.tmp_path()}/db_props"
