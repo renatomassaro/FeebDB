@@ -1,8 +1,8 @@
 defmodule Feeb.DB.BootTest do
-  # Not async because migrate_shards/0 opens every shard (see delete_all_dbs_but_this_one/1)
   use Test.Feeb.DBCase, async: false
-  alias Feeb.DB.{Boot, Config, Hooks, LocalState, Migrator, Repo, SQLite}
+  alias Feeb.DB.{Boot, Migrator, Query, Repo, SQLite}
   alias Feeb.DB, as: DB
+  alias Test.Feeb.DB, as: TestDB
 
   @moduletag db: :raw
 
@@ -33,115 +33,41 @@ defmodule Feeb.DB.BootTest do
     end
   end
 
-  describe "migrate_shards/0" do
-    test "runs the on_shard_boot hook once per shard",
-         %{db: db, shard_id: shard_id} do
-      Test.Feeb.DB.delete_all_dbs_but_this_one(db)
-      on_exit(&Test.Feeb.DB.reset_hooks/0)
-
-      # The util above (delete_all_dbs_but_this_one) will deleete all the shards opened during the
-      # boot process, but their connection are still open. Put the files back so the application
-      # pass can find them, as it would happen in a production-like scenario
-      Enum.each(Config.contexts(), fn ctx ->
-        File.touch!(Repo.get_path(ctx.name, -1))
-        if ctx.shard_type == :global, do: File.touch!(Repo.get_path(ctx.name, 1))
-      end)
-
-      # In a dedicated context, shard 1 is a regular application shard
-      {:ok, _, _} = Test.Feeb.DB.Setup.new_test_db(:test, shard_id: 1)
-
-      test_pid = self()
-
-      Hooks.register(:on_shard_boot, :test, fn payload ->
-        send(test_pid, {payload, LocalState.get_current_context!()})
-      end)
-
-      Hooks.register(:before_commit, :test, fn _ -> send(test_pid, :before_commit) end)
-      Hooks.register(:after_commit, :test, fn _ -> send(test_pid, :after_commit) end)
-
-      Boot.migrate_shards()
-
-      # Commit hooks don't run during boot
-      refute_received :before_commit
-      refute_received :after_commit
-
-      {:messages, messages} = Process.info(self(), :messages)
-      shards = Enum.map(messages, fn {%{context: ctx, shard_id: id}, _} -> {ctx, id} end)
-
-      assert shards == Enum.uniq(shards)
-
-      # Global, setup and application shards
-      assert {:lobby, 1} in shards
-      assert {:test, -1} in shards
-      assert {:test, 1} in shards
-      assert {:raw, shard_id} in shards
-
-      # The hook runs inside a write transaction, with capture and hooks disabled
-      Enum.each(messages, fn {%{context: ctx, shard_id: id}, state} ->
-        assert %{context: ^ctx, shard_id: ^id, access_type: :write} = state
-        assert %{capture?: false, hooks?: false} = state
-      end)
-
-      # The payload tells whether the context has capture enabled
-      assert [%{capture?: false}] =
-               messages
-               |> Enum.filter(&match?({%{context: :uncaptured}, _}, &1))
-               |> Enum.map(&elem(&1, 0))
-
-      assert [%{capture?: true}] =
-               messages
-               |> Enum.filter(&match?({%{context: :test, shard_id: -1}, _}, &1))
-               |> Enum.map(&elem(&1, 0))
-    end
-
-    test "a failing on_shard_boot hook is logged and does not stop the boot",
-         %{db: db, shard_id: shard_id} do
-      Test.Feeb.DB.delete_all_dbs_but_this_one(db)
-      on_exit(&Test.Feeb.DB.reset_hooks/0)
-
-      test_pid = self()
-      Hooks.register(:on_shard_boot, :failing, fn _ -> raise "boom" end)
-
-      Hooks.register(:on_shard_boot, :working, fn %{context: ctx, shard_id: id} ->
-        send(test_pid, {:ran, ctx, id})
-      end)
-
-      log = capture_log(fn -> assert :ok == Boot.migrate_shards() end)
-
-      assert log =~ "FeebDB on_shard_boot hook :failing failed"
-      assert log =~ "boom"
-      assert_received {:ran, :lobby, 1}
-      assert_received {:ran, :test, -1}
-      assert_received {:ran, :raw, ^shard_id}
-    end
-  end
-
   describe "run/0" do
     # Boot.run/0 warns while it recompiles the queries
     @tag capture_log: true
-    test "compiles the queries before migrating, so on_shard_boot hooks can use them",
-         %{db: db} do
-      Test.Feeb.DB.delete_all_dbs_but_this_one(db)
-      on_exit(&Test.Feeb.DB.reset_hooks/0)
-
-      # Shard -1 of the test context is a setup shard, so the boot migrates it
-      test_pid = self()
-
-      Hooks.register(:on_shard_boot, :test, fn
-        # Use a hand-written query, since templated ones are compiled on demand
-        %{context: :test, shard_id: -1} ->
-          send(test_pid, {:ran, DB.one({:friends, :get_by_id}, [1])})
-
-        _ ->
-          :ok
-      end)
-
+    test "compiles the queries" do
       # Pretend the queries were never compiled
       :persistent_term.erase({:db_sql_queries, {:test, :friends}})
 
       Boot.run()
 
-      assert_received {:ran, _}
+      assert Query.fetch!({:test, :friends, :get_by_id})
+    end
+
+    @tag capture_log: true
+    test "creates the directory of each context" do
+      TestDB.add_context(:booted_dir, %{shard_type: :dedicated})
+      dir = Repo.get_context_dir(:booted_dir)
+      File.rm_rf!(dir)
+
+      assert :ok == Boot.run()
+      assert File.dir?(dir)
+    end
+
+    @tag capture_log: true
+    test "migrates outdated setup shards and leaves the application shards alone",
+         %{shard_id: shard_id} do
+      TestDB.add_context(:booted, %{shard_type: :dedicated, domains: [:lobby]})
+      dir = Repo.get_context_dir(:booted)
+      File.mkdir_p!(dir)
+      TestDB.migrate_to_v1(:booted, -1)
+      TestDB.migrate_to_v1(:lobby, shard_id)
+
+      assert :ok == Boot.run()
+
+      assert %{lobby: 2} == TestDB.summarize_migrations(:booted, -1)
+      assert %{lobby: 1} == TestDB.summarize_migrations(:lobby, shard_id)
     end
   end
 

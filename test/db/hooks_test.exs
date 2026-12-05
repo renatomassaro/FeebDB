@@ -142,16 +142,16 @@ defmodule Feeb.DB.HooksTest do
     test "returns every hook, grouped by type, in the order they run" do
       first = fn _ -> :first end
       second = fn _ -> :second end
-      boot = fn _ -> :boot end
+      later = fn _ -> :later end
 
-      Hooks.register(:on_shard_boot, :boot, boot)
+      Hooks.register(:after_commit, :later, later)
       Hooks.register(:before_commit, :first, first)
       Hooks.register(:before_commit, :second, second)
 
       assert Hooks.list() == [
                {:before_commit, :first, first},
                {:before_commit, :second, second},
-               {:on_shard_boot, :boot, boot}
+               {:after_commit, :later, later}
              ]
     end
 

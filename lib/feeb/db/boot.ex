@@ -2,20 +2,15 @@ defmodule Feeb.DB.Boot do
   @moduledoc false
 
   require Logger
-  alias Feeb.DB.{Config, Query, Schema}
+  alias Feeb.DB.{Config, Query, Repo, Schema}
 
   @boot_indicator_key :feebdb_finished_booting
 
-  @global_shard_id 1
   @setup_shard_id -1
 
   def run do
-    # Queries need to be compiled before shards are migrated, so they can be used on hooks
     {t, _} = :timer.tc(fn -> prepare() end)
     Logger.info("Queries compiled in #{trunc(t / 1000)}ms")
-
-    {t, _} = :timer.tc(fn -> migrate_shards() end)
-    Logger.info("Shards migrated in #{trunc(t / 1000)}ms")
 
     {t, _} = :timer.tc(fn -> validate() end)
     Logger.info("DB setup completed in #{trunc(t / 1000)}ms")
@@ -43,86 +38,6 @@ defmodule Feeb.DB.Boot do
   ##################################################################################################
 
   ##################################################################################################
-  # Shard migration
-  ##################################################################################################
-
-  def migrate_shards do
-    Enum.each(Config.contexts(), fn context ->
-      # Make sure the context is fully set up and ready to migrate shards
-      bootstrap_context(context)
-
-      # Migrate all shards (global, setup and application ones)
-      :done = migrate_global_shards(context)
-      :done = migrate_setup_shards(context)
-      :done = migrate_application_shards(context)
-    end)
-  end
-
-  defp bootstrap_context(context) do
-    context_data_path = "#{Config.data_dir()}/#{context.name}/"
-    File.mkdir_p(context_data_path)
-  end
-
-  defp migrate_global_shards(%{shard_type: :global} = context) do
-    migrate_shard(context, @global_shard_id)
-    :done
-  end
-
-  defp migrate_global_shards(_), do: :done
-
-  defp migrate_application_shards(context) do
-    # Skip shards that were already migrated (setup and global shards, if applicable)
-    shards_to_skip = shards_to_skip_during_application_pass(context)
-
-    context
-    |> get_shards_for_context()
-    |> Stream.reject(&(&1 in shards_to_skip))
-    |> Stream.each(fn shard_id -> migrate_shard(context, shard_id) end)
-    |> Stream.run()
-
-    :done
-  end
-
-  defp migrate_setup_shards(context) do
-    migrate_shard(context, @setup_shard_id)
-    :done
-  end
-
-  defp shards_to_skip_during_application_pass(%{shard_type: :global}),
-    do: [@global_shard_id, @setup_shard_id]
-
-  defp shards_to_skip_during_application_pass(_), do: [@setup_shard_id]
-
-  # Shards of ID -99 are for internal testing and are not migrated by default
-  defp migrate_shard(_, -99), do: :ok
-
-  defp migrate_shard(context, shard_id) do
-    # We automatically migrate the shard by simply opening and closing a connection to the shard
-    # Disable capture and commit hooks on this FeebDB-initiated write
-    Feeb.DB.begin(context.name, shard_id, :write, hooks: false)
-    payload = %{context: context.name, shard_id: shard_id, capture?: context.capture?}
-    Feeb.DB.Hooks.run(:on_shard_boot, payload)
-    Feeb.DB.commit()
-    :ok
-  end
-
-  defp get_shards_for_context(context) do
-    base_path = "#{Config.data_dir()}/#{context.name}/"
-    base_path_len = String.length(base_path)
-
-    # TODO: This function stores all shards (paths) in memory, which may not be a good idea when
-    # handling thousands of shards. Benchmark, see how the code reacts and refactor if needed.
-    # TODO: Support "shard of shards" directory hierarchy
-    "#{base_path}/*.db"
-    |> Path.wildcard()
-    |> Stream.map(fn path ->
-      path
-      |> String.slice(base_path_len..-4//1)
-      |> String.to_integer()
-    end)
-  end
-
-  ##################################################################################################
   # Setup
   ##################################################################################################
 
@@ -131,6 +46,10 @@ defmodule Feeb.DB.Boot do
     all_models = get_all_models()
     compile_queries(get_all_queries(), all_contexts)
     Enum.each(all_contexts, &save_database_metadata(all_models, &1))
+
+    all_contexts
+    |> Enum.map(&Repo.get_context_dir(&1.name))
+    |> Enum.each(&File.mkdir_p!/1)
   end
 
   def validate do
